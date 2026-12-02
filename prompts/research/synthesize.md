@@ -4,7 +4,7 @@ Research findings for {company_name}:
 {findings_summary}
 
 Provide a consolidated risk assessment:
-1. Overall company risk rating (AAA/AA/A/BBB/BB/B/CCC/D)
+1. Overall company risk rating (    )
 2. Top 3 risk factors
 3. Top 3 positive factors
 4. Recommended due diligence actions

@@ -1,0 +1,781 @@
+% ==================================================================
+\chapter{The Wizard: \file{app.py}}
+% ==================================================================
+
+\file{app.py} is one long Streamlit script with no functions wrapping the UI ---
+Streamlit re-runs the whole file on every interaction, and the current step is
+kept in \code{st.session\_state.step}. Four \code{if/elif} blocks draw the four
+steps; a fifth block at the bottom draws the results once
+\code{analysis\_done} is true.
+
+\section{Session state, the actual data model}
+
+There is no database. Everything an analysis needs sits in the session
+dictionary, and the keys below are effectively the app's schema.
+
+\begin{center}
+\small
+\begin{longtable}{@{}p{4.6cm}p{2.0cm}p{7.6cm}@{}}
+\toprule
+\textbf{Key} & \textbf{Set in} & \textbf{Holds} \\
+\midrule
+\endhead
+\code{step} & everywhere & 1--4, drives which block renders \\
+\code{company\_name}, \code{cin}, \code{gstin}, \code{sector} & Step 1 & entity identity \\
+\code{loan\_amount}, \code{loan\_tenure}, \code{loan\_interest} & Step 1 & the request \\
+\code{uploaded\_files} & Step 2 & Streamlit \code{UploadedFile} objects \\
+\code{classifications} & Step 2 & \code{\{filename: \{type, path, size, approved\}\}} \\
+\code{extract\_ratios}, \code{extract\_red\_flags}, \code{custom\_fields} & Step 3 & the dynamic schema \\
+\code{financials\_all} & Step 4 & \code{\{doc\_type: extracted\_dict\}} plus \code{merged\_all} \\
+\code{financials} & Step 4 & the single primary dict used downstream \\
+\code{financials\_source\_map} & Step 4 & \code{\{field: "annual\_report" | "research" | "computed" | \dots\}} \\
+\code{cross\_ref}, \code{research}, \code{scoring\_results} & Step 4 & agent outputs \\
+\code{ml\_results} & Step 4 & logistic-regression output \\
+\code{precognitive\_signals} & Step 4 & forward-looking risk list \\
+\code{cam\_path} & Step 4 & path to the generated \code{.docx} \\
+\code{reviewer\_notes} & results & free text that triggers a re-score \\
+\code{a2a\_thread} & sidebar & the daemon thread running Flask \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Step 1 --- entity and loan details}
+
+A two-column form: company name, CIN, GSTIN, an eleven-value sector dropdown on
+the left; requested amount, tenure slider and target rate on the right. Only
+company name and loan amount are enforced. The sector value matters more than
+it looks --- it is the highest-priority input to entity-type detection
+(Section~\ref{sec:entity-detect}), and choosing ``Banking'' or ``NBFC /
+Financial Services'' switches the entire downstream KPI set from
+EBITDA/ICR/current-ratio to NIM/GNPA/CRAR.
+
+\section{Step 2 --- upload and first-pass classification}
+
+Accepted types: \code{pdf}, \code{json}, \code{csv}, \code{xlsx}, \code{xls}.
+Files are written to a fresh \code{tempfile.mkdtemp()} directory, and the
+previous run's temp directory is deleted first so repeated runs do not pile up.
+
+Classification is deliberately two-layered. A filename hint runs first, then
+PDFs get a content scan:
+
+\begin{lstlisting}[style=py]
+doc_type = "annual_report"                # default
+fname_lower = f.name.lower()
+
+if   "gst" in fname_lower:                       doc_type = "gst_filing"
+elif "bank" in fname_lower or "statement" in fname_lower:
+                                                 doc_type = "bank_statement"
+elif "itr" in fname_lower or "tax" in fname_lower:
+                                                 doc_type = "itr_filing"
+elif "alm" in fname_lower:                       doc_type = "alm_report"
+elif "shareholding" in fname_lower:              doc_type = "shareholding_pattern"
+elif "borrowing" in fname_lower or "debt" in fname_lower:
+                                                 doc_type = "borrowing_profile"
+elif "portfolio" in fname_lower or "cuts" in fname_lower:
+                                                 doc_type = "portfolio_cuts"
+
+if f.name.lower().endswith(".pdf"):
+    with pdfplumber.open(p) as pdf:
+        content_type = DocumentClassifier(pdf).classify()
+        if content_type != "annual_report":
+            doc_type = content_type
+\end{lstlisting}
+
+The guard on the last line means a content classifier that falls back to
+``annual report'' will not overwrite a confident filename hint. A file called
+\code{alm\_march.pdf} whose text does not scream ALM stays an ALM report.
+
+\section{Step 3 --- human in the loop}
+
+Every classified file gets a dropdown (override the type) and a checkbox
+(exclude it from the run). Below that sit three schema controls that are passed
+straight into the ingestor and change the JSON shape Gemini is asked for:
+
+\begin{itemize}
+  \item \textbf{Key Financial Ratios} --- toggles the post-extraction
+        \code{\_compute\_ratios()} pass.
+  \item \textbf{Red Flags \& Contingencies} --- adds or removes the
+        \code{red\_flags} object from the requested JSON schema.
+  \item \textbf{Custom Fields} --- a comma-separated list appended to the
+        prompt as an extra instruction.
+\end{itemize}
+
+This is the ``human-in-the-loop'' claim in the README, and it is real: the user
+can reclassify a misread document and narrow what the model is asked to find
+before a single expensive call happens.
+
+\section{Step 4 --- the orchestration block}
+
+The whole pipeline lives inside one \code{st.status} context so the analyst
+watches timestamps appear as each stage finishes. Stripped of logging:
+
+\begin{lstlisting}[style=py]
+e_type = detect_entity_type(cname, st.session_state.cin, sector)
+
+t_paths = [d["path"] for d in st.session_state.classifications.values()
+           if d["approved"]]
+schema  = {"ratios": st.session_state.extract_ratios,
+           "directors": True,
+           "red_flags": st.session_state.extract_red_flags}
+
+fin_all = IngestorAgent(t_paths, _log_placeholder, e_type, schema,
+                        st.session_state.custom_fields).run()
+
+p_fin = fin_all.get("annual_report") or (list(fin_all.values())[0] if fin_all else {})
+p_fin["_entity_type"] = e_type
+
+st.session_state.cross_ref = CrossReferenceAgent(fin_all).run()
+res = ResearchAgent(cname, sector).run()
+
+p_fin, back, s_map = _enrich_financials(p_fin, fin_all, res, cname)
+
+sa = ScoringAgent(cname, p_fin, res, entity_type=e_type,
+                  cross_ref=st.session_state.cross_ref)
+sr = sa.run()
+
+st.session_state.precognitive_signals = detect_precognitive_signals(res, p_fin)
+
+if ML_AVAILABLE:
+    ml_r = MLCreditModel().predict(p_fin, res, "")
+    sr["recommendation"] = sa.generate_recommendation(
+        sr["five_cs"], sr["risk_score"], ml_results=ml_r)
+    st.session_state.ml_results = ml_r
+
+st.session_state.cam_path = CAMAgent(cname, p_fin, res, sr,
+                                     st.session_state.cross_ref,
+                                     output_dir="outputs").run()
+\end{lstlisting}
+
+Two details are worth pausing on.
+
+\textbf{The primary financial dict.} Downstream code wants one flat dictionary,
+not a map of document types. Line 4 picks the annual report if present,
+otherwise the first document that came back. Upload only a GST JSON and the GST
+dict becomes ``the financials''.
+
+\textbf{Scoring runs twice when ML is available.} \code{sa.run()} produces a
+recommendation from the Five Cs alone; then \code{generate\_recommendation()}
+is called again with the ML result so the blended score can replace it. The
+second call re-runs hard-stop checks, loan sizing, tenure, divergence analysis,
+limit optimisation and fraud detection --- everything except the Five Cs
+scoring itself, which is passed in.
+
+\section{\code{\_enrich\_financials()} --- the gap filler}
+
+Extraction from a messy PDF leaves holes. This function fills them from four
+sources in priority order and records where every value came from, which is
+what the \emph{Extraction \& Source Audit} table on the Financials tab renders.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=5mm]
+\node[boxn,minimum width=38mm] (a) {1. Inference from notes\\\scriptsize ``debt free'' $\rightarrow$ borrowings = 0};
+\node[boxn,minimum width=38mm,below=of a] (b) {2. Alias normalisation\\\scriptsize \code{pat} $\rightarrow$ \code{profit\_after\_tax\_crores}};
+\node[boxn,minimum width=38mm,below=of b] (c) {3. Sibling documents\\\scriptsize GST / ITR / bank statement};
+\node[boxn,minimum width=38mm,below=of c] (d) {4. Computation\\\scriptsize D/E = debt $\div$ net worth};
+\node[boxn,minimum width=38mm,below=of d] (e) {5. Research snapshot\\\scriptsize Gemini's reading of the news};
+\node[box,minimum width=38mm,below=of e] (f) {enriched \code{financials}\\+ \code{source\_map}};
+\draw[fl](a)--(b);\draw[fl](b)--(c);\draw[fl](c)--(d);\draw[fl](d)--(e);\draw[fl](e)--(f);
+\node[lbl,right=3mm of a] {only fills fields that are still missing};
+\end{tikzpicture}
+\caption{Backfill order in \code{\_enrich\_financials()}. Earlier sources win.}
+\end{figure}
+
+\begin{lstlisting}[style=py]
+# research is the last resort, and it is tagged as such
+res_snap = research.get("financial_snapshot", {})
+for fk in ["revenue_crores", "profit_after_tax_crores", "ebitda_crores",
+           "net_worth_crores", "debt_equity_ratio", "current_ratio"]:
+    if _is_missing(fin.get(fk)) and not _is_missing(res_snap.get(fk)):
+        fin[fk]         = _coerce_num(res_snap.get(fk))
+        source_map[fk]  = "research"
+\end{lstlisting}
+
+\code{\_is\_missing()} treats \code{None}, empty containers, and the strings
+\code{""}, \code{"none"}, \code{"null"}, \code{"n/a"}, \code{"na"} as absent ---
+which matters because LLM output is full of the string \code{"N/A"}.
+
+\begin{notebox}[title=Why the source map earns its keep]
+A number pulled from a news article is not the same evidence as a number read
+off an audited balance sheet. The UI shows the provenance next to every metric,
+so a reviewer can see at a glance that, say, net worth came from
+\code{research} rather than \code{annual\_report}.
+\end{notebox}
+
+\section{The results page}
+
+Eleven tabs, plus a persistent action bar with four buttons: download the CAM
+as Word, download it as PDF, export the full JSON audit, or reset to Step 1.
+The JSON export bundles scoring, financials, research, cross-reference and
+pre-cognitive signals in one file --- the closest thing the project has to a
+reproducibility record.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.4cm}@{}}
+\toprule
+\textbf{Tab} & \textbf{Renderer} & \textbf{Shows} \\
+\midrule
+Command Center & \code{render\_credit\_command\_center} & score gauge, ML probability gauge, rating badge, Five Cs radar \\
+Risk Intel & \code{render\_risk\_intelligence} & pre-cognitive cards, risk signals with sources, timeline \\
+Pre-Cognitive & inline & leading indicators, expanded \\
+Financials & \code{render\_financial\_health} & headline metrics, ratios, credit-limit breakdown, source audit \\
+Trend Analysis & \code{render\_trend\_analysis} & CAGR / momentum, or a demo dataset button \\
+Stress Testing & \code{render\_stress\_testing} & scenario table, or a demo dataset button \\
+Specialized & \code{render\_specialized\_monitor} & shareholding pie, ALM gap, lender bars, GNPA \\
+Cross-Ref & inline & raw cross-reference JSON and red flags \\
+ML & inline & lending probability, raw model output, Five Cs rationales \\
+Live Data & \code{render\_live\_data\_panel} & MCA/GST/CIBIL/RBI/NCLT panels \\
+A2A & inline & server start button and agent card list \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{warnbox}[title=Two tabs are showing demo data]
+\code{ScoringAgent} accepts \code{trend\_analysis} and \code{stress\_test\_results}
+as constructor arguments and passes them straight through to its output.
+\file{app.py} never supplies either, so both are \code{\{\}} on every run and
+the Trend and Stress tabs fall back to hard-coded sample dictionaries behind a
+button. The engines themselves work --- \code{run\_stress\_test(financials)}
+returns real numbers --- they are simply not wired in. See
+Chapter~\ref{ch:reference}.
+\end{warnbox}
+
+\section{The Reviewer Desk}
+
+Below the tabs sits the feature that satisfies the brief's ``primary insight
+integration'' requirement. The analyst types field observations, hits
+\emph{Apply Notes \& Re-Score}, and the scoring agent runs again with
+\code{manual\_notes} populated:
+
+\begin{lstlisting}[style=py]
+sa = ScoringAgent(company_name, fin, res,
+                  manual_notes=reviewer_notes,
+                  entity_type=fin.get("_entity_type", "corporate"),
+                  cross_ref=st.session_state.cross_ref)
+new_sr = sa.run()
+if ml_results:
+    new_sr["recommendation"] = sa.generate_recommendation(
+        new_sr["five_cs"], new_sr["risk_score"], ml_results=ml_results)
+st.session_state.cam_path = CAMAgent(..., manual_notes=reviewer_notes, ...).run()
+\end{lstlisting}
+
+Those notes reach the decision through four separate paths, which is why a
+sentence like ``promoter was evasive about subsidiary debt'' moves the number
+so much:
+
+\begin{enumerate}
+  \item they are pasted into the Five Cs prompt as ``Manual field notes'';
+  \item keyword matching in \code{\_calculate\_penalties()} raises risk signals
+        worth 15--20 base points;
+  \item three of the four hard-stop rules in \code{generate\_recommendation()}
+        read the notes directly and can force a \code{REJECT};
+  \item the ML model has three binary features driven by note keywords, with
+        coefficients of $-0.65$, $-0.88$ and $-1.20$.
+\end{enumerate}
+
+% ==================================================================
+\chapter{Classification and Ingestion}
+% ==================================================================
+
+\section{\file{agents/document\_classifier.py}}
+
+131 lines, no AI. A dictionary maps eight document types to keyword lists; the
+classifier counts how many of each type's keywords appear in the first ten
+pages of text and picks the winner, walking a fixed priority order so ties
+resolve deterministically.
+
+\begin{lstlisting}[style=py]
+DOCUMENT_TYPES = {
+    "annual_report": ["annual report", "management discussion and analysis",
+                      "consolidated financial statements", "auditors report",
+                      "balance sheet", "statement of profit", ...],
+    "gst_filing":    ["gstr", "gst return", "gstr-3b", "outward supplies", ...],
+    "bank_statement":["account statement", "opening balance", "ifsc", ...],
+    "itr_filing":    ["income tax return", "assessment year", "form itr-6", ...],
+    "alm_report":    ["asset liability management", "structural liquidity",
+                      "maturity buckets", "liquidity gap", ...],
+    "shareholding_pattern": ["shareholding pattern", "promoter and promoter group", ...],
+    "borrowing_profile":    ["list of lenders", "sanctioned limit", "repayment schedule", ...],
+    "portfolio_cuts":       ["npa buckets", "collection efficiency", "par 90", ...],
+}
+
+for doc_type in PRIORITY:                 # annual_report first, portfolio_cuts last
+    if scores[doc_type] > best_score:
+        best_score, best_type = scores[doc_type], doc_type
+
+if (best_type is None or best_score == 0) and page_count > 50:
+    best_type = "annual_report"           # a 500-page PDF is an annual report
+\end{lstlisting}
+
+Text extraction tries \code{pdfplumber} pages first and falls back to PyMuPDF.
+The final fallback returns \code{annual\_report} unconditionally so the UI
+always has something to display in the dropdown.
+
+\begin{notebox}[title=Why keywords instead of a model]
+Classification runs on every upload before the user has committed to anything,
+so it must be free and instant. Costs nothing, takes milliseconds, and Step 3
+lets a human fix it. That is the right trade for this position in the flow.
+\end{notebox}
+
+\section{\file{agents/ingestor\_agent.py}}
+
+This is where documents become numbers. The constructor takes the file paths,
+a log callback, the detected entity type, the schema toggles from Step 3, and
+any custom fields.
+
+\subsection{Routing by file extension}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.6cm}@{}}
+\toprule
+\textbf{Extension} & \textbf{Method} & \textbf{What happens} \\
+\midrule
+\code{.json} & \code{\_ingest\_json} & loaded verbatim, tagged \code{structured\_data} \\
+\code{.csv} & \code{\_ingest\_csv} & counts rows, tagged \code{bank\_statement} \\
+\code{.xlsx/.xls} & \code{\_ingest\_excel} & every sheet stringified, sent to Gemini as one prompt \\
+\code{.pdf} & \code{\_extract} & classified, then dispatched to one of eight extractors \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{gotcha}[title=The CSV path is a stub]
+\begin{lstlisting}[style=py]
+def _ingest_csv(self, path):
+    with open(path) as f:
+        rows = list(csv.DictReader(f))
+    return {"_doc_type": "bank_statement",
+            "revenue_crores": len(rows),        # <- row count, not money
+            "transaction_count": len(rows)}
+\end{lstlisting}
+A 240-row bank statement reports \rupee{}240~crore of revenue. The
+cross-reference agent then compares that against the annual report and can
+raise a spurious \code{CASH\_FLOW\_CONCERN} or \code{CIRCULAR\_TRADING} flag.
+Anyone extending this project should parse credits and debits properly here
+first.
+\end{gotcha}
+
+\subsection{VectorLess RAG: choosing which pages to read}
+\label{sec:vectorless}
+
+The headline feature. A Tata Motors annual report is 500-plus pages; sending it
+to an LLM is neither affordable nor necessary. Instead of embedding and
+retrieving chunks, the ingestor does a full-text keyword sweep with PyMuPDF
+(fast, no table parsing) and keeps only pages that mention priority financial
+concepts, capped at 120 pages.
+
+\begin{lstlisting}[style=py]
+PAGE_BUDGET       = 120
+PAGES_PER_SECTION = 15
+
+SECTION_QUERIES = {
+    "identity":       ["company name", "cin", "directors", "promoter", ...],
+    "revenue":        ["revenue from operations", "turnover", "total income"],
+    "profit":         ["profit after tax", "pat", "profit before tax"],
+    "ebitda":         ["ebitda", "operating profit", "depreciation", "finance cost"],
+    "balance_sheet":  ["total assets", "total liabilities", "balance sheet"],
+    "current_items":  ["current assets", "current liabilities", "inventories"],
+    "net_worth":      ["net worth", "shareholders funds", "total equity"],
+    "debt":           ["borrowings", "total debt", "term loan"],
+    "ratios":         ["debt equity ratio", "current ratio"],
+    "notes":          ["notes to financial", "related party"],
+    ...
+}
+PRIORITY_SECTIONS = ["ebitda", "balance_sheet", "current_items",
+                     "net_worth", "debt", "ratios", "notes"]
+\end{lstlisting}
+
+\begin{lstlisting}[style=py]
+selected_pages = set(range(min(10, page_count)))   # always keep the first 10
+doc = fitz.open(path)
+for pnum in range(len(doc)):
+    txt = doc[pnum].get_text().lower()
+    if any(any(kw in txt for kw in sq[s]) for s in prio):
+        selected_pages.add(pnum)
+    if len(selected_pages) >= PAGE_BUDGET:
+        break
+doc.close()
+
+txt, tbls = self._extract_pages(pdf, sorted(selected_pages))   # pdfplumber, tables
+merged    = self._ai_extract_unified_financials(txt, tbls, entity_type)
+\end{lstlisting}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1.12mm,y=6mm]
+% page strip
+\foreach \i in {0,...,59} {
+  \fill[palegrey,draw=vgrey!40,line width=0.2pt] (\i*2.2,0) rectangle (\i*2.2+1.7,2.6);
+}
+% first 10 always selected
+\foreach \i in {0,...,9} {
+  \fill[vgold!60,draw=vgold!90,line width=0.2pt] (\i*2.2,0) rectangle (\i*2.2+1.7,2.6);
+}
+% keyword hits scattered
+\foreach \i in {17,18,19,26,27,28,29,33,41,42,43,44,52,53} {
+  \fill[vblue!55,draw=vblue,line width=0.2pt] (\i*2.2,0) rectangle (\i*2.2+1.7,2.6);
+}
+\node[lbl,anchor=north west] at (0,-0.15) {p.1};
+\node[lbl,anchor=north east] at (59*2.2+1.7,-0.15) {p.500+};
+\node[anchor=west,font=\scriptsize] at (0,4.3)
+  {\textcolor{vgold!80!black}{$\blacksquare$} first 10 pages (identity, CIN, directors)\quad
+   \textcolor{vblue}{$\blacksquare$} keyword hit on a priority section\quad
+   \textcolor{vgrey}{$\blacksquare$} skipped};
+\draw[decorate,decoration={brace,amplitude=4pt,mirror},vgrey]
+  (0,-1.0) -- (59*2.2+1.7,-1.0) node[midway,below=4pt,font=\scriptsize\itshape,text=vgrey]
+  {one linear PyMuPDF sweep, no embeddings, no vector store};
+\end{tikzpicture}
+\caption{Page selection. Only the highlighted pages are re-opened with
+\code{pdfplumber} for table extraction and sent to Gemini.}
+\end{figure}
+
+The text and tables are then truncated hard before the prompt goes out ---
+18{,}000 characters of text, 8{,}000 of table JSON in \code{\_extract\_pages},
+narrowed again to 17{,}000 and 7{,}000 in the prompt itself. That truncation is
+the real cost control; page selection just makes sure the surviving characters
+are the right ones.
+
+\subsection{Banks get a different vocabulary}
+
+If the entity type is \code{bank}, \code{nbfc} or \code{insurance}, a second
+keyword map replaces the corporate one. Searching a bank's annual report for
+``EBITDA'' finds nothing useful; searching for ``gross npa'' and ``capital
+adequacy'' finds everything.
+
+\begin{lstlisting}[style=py]
+BANKING_SECTION_QUERIES = {
+    "npa":      ["gross npa", "net npa", "non-performing"],
+    "capital":  ["capital adequacy", "crar"],
+    "deposits": ["deposits", "casa"],
+    "advances": ["advances", "loan book"],
+    "income":   ["interest earned", "net interest income", "total income"],
+    "ratios":   ["net interest margin", "cost to income", "return on assets"],
+    ...
+}
+BANKING_PRIORITY_SECTIONS = ["npa", "capital", "deposits", "advances",
+                             "balance_sheet", "ratios", "income"]
+\end{lstlisting}
+
+\subsection{The extraction prompt}
+
+One call, one JSON object, with the schema assembled dynamically from the
+Step 3 toggles:
+
+\begin{lstlisting}[style=py]
+prompt = f"""
+Extract Indian corporate financial data. Entity: {profile}. INR Crores. Prefer Consolidated.
+Inference: If "debt free" mentioned, total_borrowings = 0.
+{custom_p}
+Text: {text[:17000]}
+Tables: {tables_str[:7000]}
+Return JSON only:
+{{
+    "company_name": null, "cin": null, "fiscal_year": null,
+    {directors_p}
+    "revenue_crores": null, "profit_after_tax_crores": null, "ebitda_crores": null,
+    "total_assets_crores": null, "net_worth_crores": null, "total_borrowings_crores": null,
+    "debt_equity_ratio": null, "current_ratio": null, "interest_coverage_ratio": null,
+    {red_flags_p}
+    "extraction_notes": ""
+}}
+"""
+\end{lstlisting}
+
+\code{directors\_p} and \code{red\_flags\_p} are empty strings when the analyst
+unticked those boxes, so the model is not even asked for fields nobody wanted.
+
+\subsection{Deterministic repairs after the model answers}
+
+Three fixes run on the returned JSON, and all three exist because the LLM alone
+was not reliable enough.
+
+\textbf{CIN by regex.} If the model failed to find a Corporate Identity Number,
+a regex takes over. It strips every non-alphanumeric character from the first
+twelve pages so a CIN broken across a line or padded with spaces still matches.
+
+\begin{lstlisting}[style=py]
+CIN_PATTERN = re.compile(
+    r"\b([LU][0-9]{5}[A-Z]{2}[0-9]{4}"
+    r"(?:PLC|NPL|OPC|LLC|FLC|GOI|SGC|FTC|BNL|GAP)[0-9]{6})\b")
+
+for p in range(min(12, len(doc))):
+    cleaned = re.sub(r"[^A-Z0-9]", "", doc[p].get_text().upper())
+    if (m := CIN_PATTERN.findall(cleaned)):
+        return m[0]
+\end{lstlisting}
+
+\textbf{Ratios by arithmetic.} \code{\_compute\_ratios()} derives net worth from
+assets minus liabilities, D/E from debt over net worth, and EBITDA margin from
+EBITDA over revenue --- and reads the free-text \code{extraction\_notes} for
+phrases like ``debt free'' to set borrowings to zero rather than leaving it null.
+
+\begin{lstlisting}[style=py]
+if data.get("total_borrowings_crores") is None:
+    if any(m in notes for m in ["debt free", "zero debt", "nil debt"]):
+        data["total_borrowings_crores"] = 0.0
+
+if nw is None and data.get("total_assets_crores") and data.get("total_liabilities_crores"):
+    nw = sf(data["total_assets_crores"]) - sf(data["total_liabilities_crores"])
+    data["net_worth_crores"] = round(nw, 2)
+
+if debt is not None and nw and nw > 0:
+    data["debt_equity_ratio"] = round(debt / nw, 2)
+if rev and rev > 0 and ebitda is not None:
+    data["ebitda_margin_percent"] = round(ebitda / rev * 100, 1)
+\end{lstlisting}
+
+\textbf{Director de-duplication.} \code{deduplicate\_persons()} in
+\file{utils/indian\_context.py} strips honorifics (Mr., Smt., Shri, Dr., CA)
+and collapses whitespace before comparing, so ``Mr.\ N.~Chandrasekaran'',
+``Shri N Chandrasekaran'' and ``N. Chandrasekaran'' become one person.
+
+\subsection{Merging multiple documents}
+
+Results accumulate into \code{\{doc\_type: dict\}}, and each new document is
+merged into any existing entry for its type. The merge is conservative on
+scalars and additive on lists:
+
+\begin{lstlisting}[style=py]
+for k, v in incoming.items():
+    if k == "red_flags":                       # union of truthy flags
+        rf = dict(merged.get("red_flags", {}))
+        for rk, rv in (v or {}).items():
+            if rv: rf[rk] = rv
+        merged["red_flags"] = rf
+    elif isinstance(v, list):                  # append unseen items
+        existing = merged.get(k, [])
+        seen = {str(x).lower().strip() for x in existing}
+        for item in v:
+            if str(item).lower().strip() not in seen:
+                existing.append(item)
+        merged[k] = existing
+    elif merged.get(k) is None:                # first non-null wins
+        merged[k] = v
+\end{lstlisting}
+
+``First non-null wins'' means document order matters: whichever file was
+uploaded first sets the value that later files cannot overwrite. A
+\code{merged\_all} key also accumulates a flat union across every document,
+which is what the Specialized Monitor dashboard reads.
+
+\subsection{The eight PDF extractors}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.0cm}@{}}
+\toprule
+\textbf{Doc type} & \textbf{Pages read} & \textbf{Prompt asks for} \\
+\midrule
+\code{annual\_report} & up to 120, keyword-selected & the full unified financial schema \\
+\code{alm\_report} & first 15 & maturity buckets, liquidity gap \\
+\code{shareholding\_pattern} & first 10 & promoter \%, public \% \\
+\code{borrowing\_profile} & first 15 & lenders, sanctioned limits \\
+\code{portfolio\_cuts} & first 20 & NPA buckets \\
+\code{gst\_filing} & --- & routed to \code{\_extract\_gst} \\
+\code{itr\_filing} & --- & routed to \code{\_extract\_itr} \\
+\code{bank\_statement} & --- & routed to \code{\_extract\_bank\_statement} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{gotcha}[title=Three extractors are referenced but not defined]
+\code{\_extract()} dispatches to \code{\_extract\_gst}, \code{\_extract\_itr}
+and \code{\_extract\_bank\_statement} for PDF inputs, but those three methods do
+not exist on the class. The call raises \code{AttributeError}, which the
+per-file \code{try/except} in \code{run()} swallows into a logged warning ---
+so a GST return uploaded \emph{as a PDF} silently contributes nothing. GST and
+bank data uploaded as \code{.json} and \code{.csv} take the structured path and
+work fine, which is why the demo fixtures use those formats.
+\end{gotcha}
+
+\subsection{The Excel path}
+
+Excel files get their own treatment: every sheet is converted to a string with
+\code{df.to\_string(max\_rows=100)}, a preview of the first 20 rows per sheet is
+retained under \code{\_all\_sheets}, and the concatenated text (4{,}000
+characters per sheet) goes to Gemini with an explicit list of metrics to find.
+The result is merged into both its own document-type bucket and
+\code{merged\_all}.
+
+% ==================================================================
+\chapter{Cross-Document Fraud Checks}
+% ==================================================================
+
+\section{What \file{agents/cross\_reference\_agent.py} is looking for}
+
+The brief asked for GST returns to be cross-leveraged against bank statements
+to catch circular trading and revenue inflation. This agent does that with
+arithmetic and threshold rules --- no model needed for most of it. It needs at
+least two document types; with one it returns early and says so.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{3.4cm}p{2.1cm}p{3.1cm}p{5.0cm}@{}}
+\toprule
+\textbf{Comparison} & \textbf{Threshold} & \textbf{Flag} & \textbf{Reading} \\
+\midrule
+GST revenue vs.\ annual report & $>$20\% variance & \code{REVENUE\_MISMATCH} (HIGH) & books and tax filings disagree \\
+Bank credits vs.\ AR revenue & ratio $<$ 0.50 & \code{CASH\_FLOW\_CONCERN} (MED) & sales not reaching the bank; off-books activity \\
+Bank credits vs.\ AR revenue & ratio $>$ 1.50 & \code{CIRCULAR\_TRADING} (HIGH) & more money cycling than revenue earned \\
+Bounced transactions & $>$5 & \code{BOUNCE\_CONCERN} & liquidity stress; HIGH above 10 \\
+ITR income vs.\ AR revenue & $>$20\% variance & \code{REVENUE\_MISMATCH} & HIGH above 30\% \\
+ITR income vs.\ bank credits & $>$25\% variance & \code{CASHFLOW\_MISMATCH} & declared income unsupported by flows \\
+GSTR-2A vs.\ GSTR-3B ITC & $>$10\% mismatch & \code{FAKE\_ITC\_RISK} & credit claimed that suppliers never reported; HIGH above 25\% \\
+GSTR-1 vs.\ GSTR-3B turnover & $>$15\% variance & \code{REVENUE\_MISMATCH} & inconsistent turnover within GST itself \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The fake-ITC check is the most specifically Indian rule in the codebase.
+GSTR-2A is auto-populated from what your suppliers filed; GSTR-3B is what you
+claimed. A gap between them is the standard signature of invoices from
+suppliers who never paid the tax.
+
+\begin{lstlisting}[style=py]
+if gstr2a_itc > 0:
+    itc_mismatch = abs(gstr3b_itc - gstr2a_itc) / gstr2a_itc
+    if itc_mismatch > 0.10:
+        flags.append({
+            "type": "FAKE_ITC_RISK",
+            "severity": "HIGH" if itc_mismatch > 0.25 else "MEDIUM",
+            "description": f"GSTR-2A ITC ({gstr2a_itc:.1f} Cr) vs GSTR-3B ITC "
+                           f"claimed ({gstr3b_itc:.1f} Cr) — {itc_mismatch*100:.1f}% "
+                           f"mismatch. Possible fake Input Tax Credit.",
+        })
+\end{lstlisting}
+
+Two roll-up verdicts come out at the end, and they matter because the scoring
+agent's hard-stop logic reads them directly:
+
+\begin{lstlisting}[style=py]
+circular_risk  = "High"   if any(f["type"] == "CIRCULAR_TRADING" for f in flags) \
+            else "Medium" if len(flags) > 0 else "Low"
+inflation_risk = "High"   if any(f["type"] == "REVENUE_MISMATCH" for f in flags) else "Low"
+\end{lstlisting}
+
+An optional Gemini forensic pass (\code{\_ai\_cross\_reference}) looks for
+round-tripping and related-party patterns the rules miss. It returns
+immediately when \code{OPTIMIZED\_API\_FLOW} is on, which is the default.
+
+% ==================================================================
+\chapter{The Research Agent}
+% ==================================================================
+
+\section{Five domains, honestly scoped}
+
+\file{agents/research\_agent.py} carries an unusually candid docstring: MCA21
+has no public API, e-Courts needs a captcha, and CIBIL Commercial requires an
+institutional agreement. Rather than pretend otherwise, the agent searches the
+public web for the same signals and names the production integrations that
+would replace it.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{3.0cm}p{11.4cm}@{}}
+\toprule
+\textbf{Domain} & \textbf{Query in optimised mode} \\
+\midrule
+\code{company\_news} & \emph{\{company\} India latest financial results revenue profit credit rating CRISIL ICRA CARE} \\
+\code{promoter\_background} & \emph{\{company\} promoter background wilful defaulter criminal SFIO India} \\
+\code{mca\_filings} & \emph{\{company\} MCA filing ROC director disqualification charge satisfaction} \\
+\code{legal\_disputes} & \emph{\{company\} NCLT DRT e-courts litigation arbitration IBC CIRP India} \\
+\code{sector\_regulatory} & \emph{\{sector\} India RBI regulations SEBI action 2025 lending norms} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With the optimisation off, each domain expands to two or three narrower
+queries --- twelve searches instead of five. Every result is truncated to 600
+characters and prefixed with its URL, so the synthesis prompt sees citations:
+
+\begin{lstlisting}[style=py]
+for item in r.get("results", []):
+    snippet = item.get("content", "")[:600]
+    url     = item.get("url", "")
+    if snippet:
+        domain_snippets.append(f"[Source: {url}]\n{snippet}")
+time.sleep(1.0)                              # rate-limit courtesy
+\end{lstlisting}
+
+A module-level \code{\_research\_cache} keyed on lowercased company name means
+re-running the same company in one session costs nothing.
+
+\section{Synthesis: turning snippets into a schema}
+
+Everything collected (capped at 7{,}000 characters, four snippets per domain)
+goes into one Gemini call whose prompt spends more space on analysis rules than
+on the data. These rules encode credit judgement that a generic summariser
+would get wrong:
+
+\begin{lstlisting}
+1. MCA signals: director disqualification, ROC filing defaults, charge satisfaction
+2. e-Courts / NCLT: distinguish (a) insolvency/IBC [HIGH RISK] vs
+   (b) demerger/restructuring schemes [NEUTRAL] vs (c) subsidiary debt recovery [LOW RISK]
+3. SEBI: enforcement orders, settlement orders, insider trading, disclosure failures
+4. RBI: licence issues, regulatory directions, penalties
+5. Credit ratings: CRISIL/ICRA/CARE/Brickwork — note the exact rating and outlook
+6. Promoter: wilful defaulter lists, SFIO investigations, criminal cases
+7. Sector: specific RBI sectoral limits, NBFC exposure norms
+8. Financial snapshot: extract approximate INR crore values if credible sources mention them
+\end{lstlisting}
+
+Rule 2 is the one that saves the model from itself. A large Indian company
+appears in NCLT filings constantly for perfectly healthy reasons --- demergers,
+amalgamations, capital reductions. Treating every NCLT mention as distress
+would fail almost every big borrower. That distinction is enforced again
+downstream in \code{\_is\_excluded\_nclt()}.
+
+\section{The output contract}
+
+The returned JSON is stable and the rest of the system depends on it. Every
+domain gets booleans (which drive penalties), a risk level (which drives
+grading), and a summary (which lands in the CAM).
+
+\begin{lstlisting}[style=js]
+{
+  "company_news": {"sentiment": "...", "positive_signals": [], "risk_signals": [],
+                   "default_mentions": false, "external_credit_rating": null, "summary": ""},
+  "promoter_background": {"reputation": "Good/Moderate/Poor", "criminal_cases": false,
+                   "wilful_defaulter": false, "sfio_investigation": false,
+                   "risk_level": "Low/Medium/High", "summary": ""},
+  "mca_signals": {"director_disqualified": false, "filing_defaults": false,
+                   "charge_satisfaction_pending": false, "mca_risk": "Low", "summary": ""},
+  "legal_disputes": {"ecourts_cases": [], "nclt_proceedings": false, "nclt_type": null,
+                   "drt_cases": false, "ibc_cirp": false, "litigation_risk": "Low", "summary": ""},
+  "regulatory": {"sebi_actions": false, "sebi_settlement": false, "rbi_issues": false,
+                   "rbi_penalty": false, "regulatory_risk": "Low", "summary": ""},
+  "sector_headwinds": {"sector_health": "Strong/Stable/Stressed/Distressed",
+                   "headwinds": [], "tailwinds": [], "lending_risk": "Low", "summary": ""},
+  "financial_snapshot": {"revenue_crores": null, "profit_after_tax_crores": null,
+                   "confidence": "Low/Medium/High", "summary": ""},
+  "overall_sentiment": {"risk_rating": "A/B/C/D", "top_risks": [],
+                   "early_warning_signals": [], "preliminary_recommendation": "Proceed"}
+}
+\end{lstlisting}
+
+Three post-processing steps run before the dict is handed back:
+
+\begin{lstlisting}[style=py]
+ext_rating = result.get("company_news", {}).get("external_credit_rating")
+if ext_rating:
+    result["external_credit_rating"] = ext_rating       # promote for the scorer
+
+result.setdefault("financial_snapshot", {...})           # never absent
+
+if "legal_disputes" in result and "litigation" not in result:
+    result["litigation"] = result["legal_disputes"]      # alias for older callers
+\end{lstlisting}
+
+That last alias exists because different parts of the codebase were written
+against different key names. \code{ScoringAgent.\_calculate\_penalties} reads
+\code{litigation} first and falls back to \code{legal\_disputes};
+\code{MLCreditModel} only ever reads \code{litigation}. Without the alias the
+ML feature \code{no\_litigation\_risk} would silently be zero on every run.
+
+\section{When everything fails}
+
+\code{\_empty\_research()} returns a fully-populated neutral structure with
+\code{research\_unavailable: True}, every boolean false and every risk level
+Low or Medium. Nothing downstream has to null-check, and a missing Tavily key
+degrades the analysis instead of crashing it.

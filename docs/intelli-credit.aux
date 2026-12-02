@@ -1,0 +1,225 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\pgfsyspdfmark {pgfid1}{5962290}{48982398}
+\@writefile{toc}{\contentsline {chapter}{\numberline {1}What Intelli-Credit Is}{1}{chapter.1}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {1.1}The problem it was built for}{1}{section.1.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {1.2}The one-paragraph version of how it works}{1}{section.1.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {2}Running It}{3}{chapter.2}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {2.1}What you need first}{3}{section.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {2.2}Install and launch}{3}{section.2.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {2.3}The devcontainer}{4}{section.2.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {3}Map of the Repository}{5}{chapter.3}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {3.1}Directory tree}{5}{section.3.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {3.2}Sizes, so you know where the weight is}{6}{section.3.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {4}Architecture}{7}{chapter.4}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {4.1}The pipeline end to end}{7}{section.4.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {4.1}{\ignorespaces One analysis run, from wizard to memo. Solid arrows are data flow; the dashed arrow is rendering.}}{7}{figure.caption.2}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{fig:pipeline}{{4.1}{7}{One analysis run, from wizard to memo. Solid arrows are data flow; the dashed arrow is rendering}{figure.caption.2}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {4.2}Who imports whom}{8}{section.4.2}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {4.2}{\ignorespaces Import direction. Arrows point from importer to imported.}}{8}{figure.caption.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4.3}Where the external calls happen}{8}{section.4.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4.4}The \texttt  {\small  OPTIMIZED\_API\_FLOW} switch}{9}{section.4.4}\protected@file@percent }
+\gdef \LT@i {\LT@entry 
+    {1}{136.88284pt}\LT@entry 
+    {1}{68.9055pt}\LT@entry 
+    {1}{222.2411pt}}
+\@writefile{toc}{\contentsline {chapter}{\numberline {5}The Wizard: \textcolor {vblue}{\texttt  {\small  app.py}}}{10}{chapter.5}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {5.1}Session state, the actual data model}{10}{section.5.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.2}Step 1 --- entity and loan details}{10}{section.5.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.3}Step 2 --- upload and first-pass classification}{11}{section.5.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.4}Step 3 --- human in the loop}{11}{section.5.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.5}Step 4 --- the orchestration block}{11}{section.5.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.6}\texttt  {\small  \_enrich\_financials()} --- the gap filler}{12}{section.5.6}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {5.1}{\ignorespaces Backfill order in \texttt  {\small  \_enrich\_financials()}. Earlier sources win.}}{13}{figure.caption.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.7}The results page}{13}{section.5.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5.8}The Reviewer Desk}{14}{section.5.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {6}Classification and Ingestion}{15}{chapter.6}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {6.1}\textcolor {vblue}{\texttt  {\small  agents/document\_classifier.py}}}{15}{section.6.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {6.2}\textcolor {vblue}{\texttt  {\small  agents/ingestor\_agent.py}}}{15}{section.6.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.1}Routing by file extension}{15}{subsection.6.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.2}VectorLess RAG: choosing which pages to read}{16}{subsection.6.2.2}\protected@file@percent }
+\newlabel{sec:vectorless}{{6.2.2}{16}{VectorLess RAG: choosing which pages to read}{subsection.6.2.2}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {6.1}{\ignorespaces Page selection. Only the highlighted pages are re-opened with \texttt  {\small  pdfplumber} for table extraction and sent to Gemini.}}{17}{figure.caption.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.3}Banks get a different vocabulary}{17}{subsection.6.2.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.4}The extraction prompt}{17}{subsection.6.2.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.5}Deterministic repairs after the model answers}{18}{subsection.6.2.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.6}Merging multiple documents}{18}{subsection.6.2.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.7}The eight PDF extractors}{19}{subsection.6.2.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2.8}The Excel path}{19}{subsection.6.2.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {7}Cross-Document Fraud Checks}{20}{chapter.7}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {7.1}What \textcolor {vblue}{\texttt  {\small  agents/cross\_reference\_agent.py}} is looking for}{20}{section.7.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {8}The Research Agent}{21}{chapter.8}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {8.1}Five domains, honestly scoped}{21}{section.8.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {8.2}Synthesis: turning snippets into a schema}{21}{section.8.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {8.3}The output contract}{22}{section.8.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {8.4}When everything fails}{22}{section.8.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {9}The Scoring Agent}{23}{chapter.9}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\newlabel{ch:scoring}{{9}{23}{The Scoring Agent}{chapter.9}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {9.1}The shape of a scoring run}{23}{section.9.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {9.1}{\ignorespaces Six stages. Only two touch a language model, and neither can set the final number.}}{23}{figure.caption.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.2}Stage 1 --- ratio anchors}{23}{section.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.2.1}Corporate thresholds}{23}{subsection.9.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.2.2}Banks, NBFCs and insurers get a different rulebook}{24}{subsection.9.2.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.3}Stage 2 --- the Five Cs prompt}{24}{section.9.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.4}Stage 3 --- weights and penalties}{25}{section.9.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.4.1}The penalty engine}{25}{subsection.9.4.1}\protected@file@percent }
+\gdef \LT@ii {\LT@entry 
+    {1}{131.19194pt}\LT@entry 
+    {2}{43.66667pt}\LT@entry 
+    {2}{100.12364pt}\LT@entry 
+    {1}{159.6447pt}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.4.2}What raises a signal}{26}{subsection.9.4.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.4.3}The demerger guard}{26}{subsection.9.4.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.5}Stage 4 --- blending rules with the model}{27}{section.9.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.6}Stage 5 --- the decision}{27}{section.9.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.6.1}Score to rating to price}{28}{subsection.9.6.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {9.2}{\ignorespaces Blended score to rating to price to decision, for a corporate borrower. Banks, NBFCs and insurers use lower rate tables.}}{28}{figure.caption.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.6.2}Loan sizing}{28}{subsection.9.6.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.6.3}Tenure from purpose}{29}{subsection.9.6.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.6.4}The research grade}{29}{subsection.9.6.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.6.5}What the model cannot override}{29}{subsection.9.6.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.7}Everything else bolted onto the recommendation}{30}{section.9.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9.8}SWOT}{30}{section.9.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {10}The Credit Appraisal Memo}{31}{chapter.10}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {10.1}\textcolor {vblue}{\texttt  {\small  agents/cam\_agent.py}} --- 40 lines of glue}{31}{section.10.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {10.2}\textcolor {vblue}{\texttt  {\small  core/cam\_generator.py}} --- the document builder}{31}{section.10.2}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {10.1}{\ignorespaces CAM section order. Gold sections render only when the matching data exists; red renders only when signals were detected.}}{31}{figure.caption.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {10.2.1}House style}{32}{subsection.10.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {10.2.2}The financial table adapts to the entity}{32}{subsection.10.2.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {10.2.3}PDF export}{32}{subsection.10.2.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {11}The Risk Engine}{33}{chapter.11}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {11.1}Five dataclasses that carry the results}{33}{section.11.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11.2}Confidence and time decay}{33}{section.11.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11.3}Timeline extraction}{33}{section.11.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11.4}Pre-cognitive signals}{34}{section.11.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11.5}Fraud detection}{34}{section.11.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11.6}Credit limit optimiser}{34}{section.11.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {11.7}Divergence analysis}{35}{section.11.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {12}The ML Credit Model}{36}{chapter.12}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {12.1}Why logistic regression}{36}{section.12.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {12.2}The corporate coefficients}{37}{section.12.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {12.3}From features to a decision}{37}{section.12.3}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {12.1}{\ignorespaces The sigmoid, the two decision thresholds, and the worked example from Section~\ref {sec:ml-worked}.}}{38}{figure.caption.10}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {12.4}A worked example}{38}{section.12.4}\protected@file@percent }
+\newlabel{sec:ml-worked}{{12.4}{38}{A worked example}{section.12.4}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {12.5}The explainability payload}{39}{section.12.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {13}Stress Testing}{40}{chapter.13}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {13.1}The four scenarios}{40}{section.13.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {13.2}Monte Carlo}{40}{section.13.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {14}Trend Analysis}{42}{chapter.14}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {14.1}CAGR}{42}{section.14.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {14.2}Momentum}{42}{section.14.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {14.3}Insight generation}{42}{section.14.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {15}Live Data Integration}{44}{chapter.15}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {15.1}Composite risk from live sources}{44}{section.15.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {15.2}The enricher}{45}{section.15.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {16}The Databricks Layer}{46}{chapter.16}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{lof}{\contentsline {figure}{\numberline {16.1}{\ignorespaces Medallion layers as implemented, with the local paths mirroring the Delta table names.}}{46}{figure.caption.11}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {16.1}Schemas as they would be declared}{46}{section.16.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {16.2}Quality expectations}{46}{section.16.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {16.3}Cross-reference as a join}{47}{section.16.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {16.4}The audit trail}{47}{section.16.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {17}The Other VectorLess Path}{48}{chapter.17}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\newlabel{sec:vectorless-alt}{{17}{48}{The Other VectorLess Path}{chapter.17}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {17.1}Two-pass parsing}{48}{section.17.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {17.1}{\ignorespaces The two-pass design: cheap breadth first, expensive depth second.}}{48}{figure.caption.12}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {17.2}OCR fallback}{48}{section.17.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {17.3}Source-tagged extraction}{49}{section.17.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {18}Indian Context Configuration}{50}{chapter.18}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {18.1}Entity detection}{50}{section.18.1}\protected@file@percent }
+\newlabel{sec:entity-detect}{{18.1}{50}{Entity detection}{section.18.1}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {18.2}What each entity type changes}{50}{section.18.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {18.3}Gauge thresholds}{51}{section.18.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {18.4}Health score weights}{51}{section.18.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {19}Dashboards}{52}{chapter.19}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {19.1}The re-export shim}{52}{section.19.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {19.2}The seven panels}{52}{section.19.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {19.2.1}Credit Risk Command Center}{52}{subsection.19.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {19.2.2}Risk Intelligence Monitor}{53}{subsection.19.2.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {19.2.3}Financial Health Analyzer}{53}{subsection.19.2.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {19.2.4}Specialized Monitor}{53}{subsection.19.2.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {19.2.5}Trend, Stress and Live Data}{53}{subsection.19.2.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {19.3}Shared conventions}{53}{section.19.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {20}The A2A Protocol Server}{54}{chapter.20}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\@writefile{toc}{\contentsline {section}{\numberline {20.1}Four files}{54}{section.20.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.2}Task lifecycle}{54}{section.20.2}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {20.1}{\ignorespaces States from \texttt  {\small  TaskState}. \texttt  {\small  cancel\_task()} refuses to move a task out of \texttt  {\small  completed} or \texttt  {\small  failed}.}}{54}{figure.caption.13}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.3}Endpoints}{55}{section.20.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.4}A full pipeline call}{55}{section.20.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.5}Inside the orchestrator}{56}{section.20.5}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {20.2}{\ignorespaces \texttt  {\small  \_execute\_orchestrator} reports progress by updating task status and attaching an artifact after each stage.}}{56}{figure.caption.14}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.6}Streaming with SSE}{57}{section.20.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.7}Calling a single agent}{57}{section.20.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.8}Agent cards}{57}{section.20.8}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {20.9}Error codes}{58}{section.20.9}\protected@file@percent }
+\@writefile{toc}{\contentsline {chapter}{\numberline {21}Reference}{59}{chapter.21}\protected@file@percent }
+\@writefile{lof}{\addvspace {10\p@ }}
+\@writefile{lot}{\addvspace {10\p@ }}
+\newlabel{ch:reference}{{21}{59}{Reference}{chapter.21}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {21.1}Data contracts between stages}{59}{section.21.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {21.1.1}Ingestor output}{59}{subsection.21.1.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {21.1.2}Cross-reference output}{59}{subsection.21.1.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {21.1.3}Scoring output}{59}{subsection.21.1.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {21.2}Environment variables}{60}{section.21.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {21.3}The prompt library}{60}{section.21.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {21.4}Demo data}{61}{section.21.4}\protected@file@percent }
+\gdef \LT@iii {\LT@entry 
+    {1}{148.26378pt}\LT@entry 
+    {1}{131.50148pt}\LT@entry 
+    {1}{148.26378pt}}
+\@writefile{toc}{\contentsline {section}{\numberline {21.5}Known rough edges}{62}{section.21.5}\protected@file@percent }
+\gdef \LT@iv {\LT@entry 
+    {1}{148.26378pt}\LT@entry 
+    {1}{38.30753pt}\LT@entry 
+    {1}{222.2411pt}}
+\@writefile{toc}{\contentsline {section}{\numberline {21.6}Where to start if you are extending this}{63}{section.21.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {21.7}File index}{63}{section.21.7}\protected@file@percent }
+\gdef \LT@v {\LT@entry 
+    {2}{90.23514pt}\LT@entry 
+    {1}{330.36124pt}}
+\@writefile{toc}{\contentsline {section}{\numberline {21.8}Glossary}{64}{section.21.8}\protected@file@percent }
+\ttl@finishall
+\gdef \@abspage@last{70}

@@ -1,0 +1,392 @@
+% ==================================================================
+\chapter{Reference}
+\label{ch:reference}
+% ==================================================================
+
+\section{Data contracts between stages}
+
+Nothing in this codebase is typed at runtime, so the dictionary keys \emph{are}
+the interface. This is the map.
+
+\subsection{Ingestor output}
+
+\begin{lstlisting}[style=js]
+{
+  "annual_report": {
+    "company_name": "Tata Motors Limited",
+    "cin": "L28920MH1945PLC004520",
+    "fiscal_year": "FY2024",
+    "directors": [...], "promoters": [...],
+    "revenue_crores": 437928.0, "profit_after_tax_crores": 31807.0,
+    "ebitda_crores": 61000.0, "ebitda_margin_percent": 13.9,
+    "total_assets_crores": 372000.0, "net_worth_crores": 84000.0,
+    "total_borrowings_crores": 62000.0,
+    "debt_equity_ratio": 0.74, "current_ratio": 1.02,
+    "interest_coverage_ratio": 6.2,
+    "red_flags": {"audit_qualified": false, "going_concern_issue": false},
+    "extraction_notes": "...",
+    "_entity_type": "corporate"
+  },
+  "gst_filing":  { ... },
+  "merged_all":  { flat union across every document }
+}
+\end{lstlisting}
+
+Keys prefixed with an underscore are internal metadata, not extracted data:
+\code{\_entity\_type}, \code{\_doc\_type}, \code{\_source\_file},
+\code{\_sheets}, \code{\_all\_sheets}, \code{\_requested\_amount}.
+
+\subsection{Cross-reference output}
+
+\begin{lstlisting}[style=js]
+{
+  "cross_reference_performed": true,
+  "documents_compared": ["annual_report", "gst_filing"],
+  "flags": [{"type": "REVENUE_MISMATCH", "severity": "HIGH",
+             "description": "GST revenue (810 Cr) vs Annual Report (820 Cr) — 1.2% variance"}],
+  "findings": {"gst_vs_annual_report": {"gst_revenue": 810.0, "ar_revenue": 820.0}},
+  "circular_trading_risk": "Low",      // High | Medium | Low  -> read by hard stops
+  "revenue_inflation_risk": "Low",     // High | Low           -> read by hard stops
+  "summary": "Cross-referenced 2 documents. Found 1 flag(s)."
+}
+\end{lstlisting}
+
+\subsection{Scoring output}
+
+\begin{lstlisting}[style=js]
+{
+  "five_cs": {"character_score": 78, "character_rationale": "...",
+              "capacity_score": 81,  "capacity_rationale": "...",
+              "capital_score": 75, "collateral_score": 62, "conditions_score": 68,
+              "capacity_score_floor_enforced": true},
+  "risk_score": {"raw_scores": {...}, "weights": {...},
+                 "weighted_score": 74.85, "penalty_applied": 3.2,
+                 "penalty_breakdown": [ {full RiskSignal derivation} ],
+                 "final_score": 71.65, "rating": "BBB",
+                 "score_breakdown": {"capacity": {"score": 81, "weight": 0.30,
+                                                  "contribution": 24.3}, ...}},
+  "recommendation": {"decision": "CONDITIONAL_APPROVE",
+                     "decision_rationale": "...", "rejection_reason": null,
+                     "recommended_amount_crores": 120.0,
+                     "interest_rate_percent": 13.0, "tenure_months": 60,
+                     "key_conditions": [...],
+                     "final_score": 76.9, "rating": "A",
+                     "blend_details": {...}, "research_rating": {...},
+                     "divergence_report": {...}, "credit_limit": {...},
+                     "risk_timeline": [...], "fraud_signals": [...],
+                     "fraud_risk_level": "LOW", "risk_signals_detail": [...]},
+  "ratio_anchors": {...},
+  "swot": {"strengths": [], "weaknesses": [], "opportunities": [], "threats": []},
+  "trend_analysis": {},          // passed through; empty from the UI
+  "stress_test_results": {}      // passed through; empty from the UI
+}
+\end{lstlisting}
+
+\begin{warnbox}[title=Two \code{final\_score} values]
+\code{risk\_score.final\_score} is the Five Cs score after penalties.
+\code{recommendation.final\_score} is that number blended 55/45 with the ML
+score. They differ, and every consumer should read the recommendation's copy ---
+which is what the UI, the CAM and the dashboards all do.
+\end{warnbox}
+
+\section{Environment variables}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{8.0cm}@{}}
+\toprule
+\textbf{Variable} & \textbf{Default} & \textbf{Effect} \\
+\midrule
+\code{GEMINI\_API\_KEY} & --- & required; without it every LLM stage degrades to its fallback \\
+\code{TAVILY\_API\_KEY} & --- & required for research; without it research returns empty \\
+\code{OPTIMIZED\_API\_FLOW} & \code{true} & fewer searches, no forensic AI pass, templated rationale \\
+\code{REALTIME\_MOCK\_MODE} & \code{true} & live-data tab serves fixtures \\
+\code{GOV\_DATA\_API\_KEY} & \code{""} & bearer token for MCA and NCLT when mock mode is off \\
+\code{GST\_API\_KEY} & \code{""} & GST portal key \\
+\code{CIBIL\_API\_KEY} & \code{""} & CIBIL commercial bureau key \\
+\code{TALLY\_PRIME\_API} & \code{""} & declared, not yet used \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The three boolean flags are parsed with the same idiom everywhere, so
+\code{1}, \code{yes} and \code{on} all work:
+
+\begin{lstlisting}[style=py]
+OPTIMIZED_API_FLOW = os.getenv("OPTIMIZED_API_FLOW", "true") \
+                       .strip().lower() in {"1", "true", "yes", "on"}
+\end{lstlisting}
+
+\section{The prompt library}
+
+\file{prompts/} holds markdown templates loaded by
+\code{PromptLoader.load(agent, name, variables)}, which reads
+\file{prompts/\{agent\}/\{name\}.md} and does \code{\{variable\}} substitution.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.2cm}@{}}
+\toprule
+\textbf{Path} & \textbf{Lines} & \textbf{Contents} \\
+\midrule
+\code{cam/cam\_template.md} & 57 & six-section CAM outline with RBI framing \\
+\code{scoring/five\_cs.md} & 40 & the Five Cs rubric with sub-criteria \\
+\code{scoring/risk\_score.md} & 38 & risk score prompt \\
+\code{ingestor/debt\_profile.md} & 39 & lenders, limits, covenants \\
+\code{ingestor/financials.md} & 22 & core financial schema \\
+\code{ingestor/gst\_analysis.md} & 22 & GST mismatch detection \\
+\code{ingestor/red\_flags.md} & 17 & red-flag definitions \\
+\code{ingestor/basic\_info.md} & 15 & company identity \\
+\code{research/litigation.md} & 23 & NCLT, DRT, e-Courts \\
+\code{research/mca.md} & 23 & MCA filing signals \\
+\code{research/synthesize.md} & 20 & consolidated risk rating \\
+\code{research/company\_news.md} & 18 & news sentiment \\
+\code{research/promoter.md} & 0 & empty \\
+\code{research/regulatory.md} & 0 & empty \\
+\code{research/sector.md} & 0 & empty \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{warnbox}[title=The loader is never called]
+Every agent builds its prompts as f-strings inline. \code{PromptLoader} is
+imported nowhere, three templates are empty, and the ones with content have
+drifted from what the code actually sends --- for example
+\code{scoring/five\_cs.md} asks for an \code{overall\_score} and a
+\code{grade} field that the live prompt does not request and the parser does
+not read. Treat \file{prompts/} as design notes, not as configuration. Moving
+the real prompts into it would be a genuine improvement: prompt changes would
+stop being code changes.
+\end{warnbox}
+
+\section{Demo data}
+
+\file{demo\_data/} exists to prove the decision engine produces all three
+outcomes on demand.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{9.8cm}@{}}
+\toprule
+\textbf{File} & \textbf{Contents} \\
+\midrule
+\code{scenarios/approve\_case.json} & Aarohan Components: \rupee{}820~Cr revenue, ICR 4.9$\times$, D/E 0.46$\times$, rated A, clean field notes \\
+\code{scenarios/conditional\_case.json} & borderline metrics, some adverse signals \\
+\code{scenarios/reject\_case.json} & distressed metrics plus damaging field notes \\
+\code{reject/} & matching bank statement, GST and ITR fixtures with mismatches \\
+\code{run\_case\_decisions.py} & runs both engines over the scenarios and prints expected vs.\ predicted \\
+\code{generate\_realtime\_stream.py} & produces a 24-hour signal stream and an hourly transaction CSV \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each scenario carries an \code{expected\_decision}, which makes the runner a
+crude regression test:
+
+\begin{lstlisting}[style=sh]
+python demo_data/run_case_decisions.py
+\end{lstlisting}
+
+\begin{lstlisting}[style=py]
+def run_ml_decision(case_data: dict) -> dict:
+    ml = MLCreditModel().predict(
+        financials=case_data.get("financials", {}),
+        research=case_data.get("research", {}),
+        manual_notes=case_data.get("manual_notes", ""))
+    return {"case_id": case_data.get("case_id"),
+            "expected": case_data.get("expected_decision"),
+            "predicted": ml.get("ml_decision"),
+            "probability": ml.get("ml_probability_of_lending")}
+\end{lstlisting}
+
+Because it imports \code{MLCreditModel} and \code{ScoringAgent} directly, the
+ML half runs with no API key at all. That is the fastest way to check the
+decision logic after a change.
+
+\section{Known rough edges}
+
+Collected in one place, ordered by how much they affect results. None of these
+stop the system working; all of them are things a reader should know before
+trusting or extending it.
+
+\begin{center}
+\small
+\begin{longtable}{@{}p{5.0cm}p{4.2cm}p{5.0cm}@{}}
+\toprule
+\textbf{Issue} & \textbf{Where} & \textbf{Effect / fix} \\
+\midrule
+\endhead
+Three PDF extractors dispatched but never defined
+& \file{agents/ingestor\_agent.py}, \code{\_extract()}
+& GST, ITR and bank PDFs contribute nothing; the exception is swallowed. Define
+\code{\_extract\_gst}, \code{\_extract\_itr}, \code{\_extract\_bank\_statement}
+or route them to \code{\_extract\_generic}. \\
+
+CSV ingestion reports row count as revenue
+& \code{\_ingest\_csv()}
+& fabricates a revenue figure that the cross-reference agent then compares
+against real numbers. Parse credits and debits instead. \\
+
+Overall stress score is always 33.3
+& \file{core/stress\_testing.py}, \code{\_calculate\_overall\_stress\_score()}
+& numerator and denominator use the same sum; scenario risk levels are also
+fixed by severity label rather than the stressed ratio. \\
+
+Trend and stress results never reach the scorer
+& \file{app.py} step 4
+& \code{ScoringAgent(trend\_analysis=..., stress\_test\_results=...)} is never
+passed; both tabs show demo data and six penalty rules can never fire. \\
+
+Pre-cognitive sector check reads the wrong key
+& \file{core/risk\_engine.py}, \code{detect\_precognitive\_signals()}
+& looks for \code{sector\_regulatory}; research emits \code{sector\_headwinds}.
+That signal never fires. \\
+
+Lakehouse writes are not wired
+& \file{app.py} imports \code{DatabricksDataLayer} only for a flag
+& no bronze/gold records are produced by a UI run. Add
+\code{write\_bronze()} and \code{write\_gold\_scores()} calls. \\
+
+Live-data overrides are shown, not applied
+& \file{core/realtime\_integration.py} + Live Data tab
+& a CIBIL wilful-defaulter confirmation does not reach the hard-stop check. \\
+
+\code{dashboards/\_\_init\_\_.py} exec hack
+& package init
+& breaks if the process CWD is not the repo root. Move the four functions into
+the package. \\
+
+\code{PENALTY\_RULES} is dead
+& \file{agents/scoring\_agent.py}
+& editing it changes nothing; the live rules are hard-coded in
+\code{\_calculate\_penalties()}. \\
+
+\code{PromptLoader} and \file{utils/retry.py} unused; three prompts empty
+& \file{utils/}, \file{prompts/}
+& dead code that reads like live configuration. \\
+
+Four copies of \code{\_gemini\_with\_retry}
+& ingestor, research, scoring, cross-reference
+& consolidate into \file{utils/retry.py}. \\
+
+\code{requirements.txt} is UTF-16 encoded
+& repository root
+& some tooling reads it as binary; \code{pip} on a fresh checkout may need
+\code{uv sync} instead. \\
+
+No authentication on the A2A server
+& \file{a2a/server.py}
+& cards advertise bearer auth; no route enforces it. \\
+
+In-memory task store; dev server
+& \file{a2a/task\_manager.py}, \file{a2a/server.py}
+& tasks vanish on restart and cannot be shared across workers. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Where to start if you are extending this}
+
+Four changes, in the order that gives the most back per hour spent.
+
+\textbf{1. Port the good extraction prompt.}
+\file{core/financial\_extractor.py} has unit-scaling rules (millions
+$\rightarrow$ crores, lakhs $\rightarrow$ crores), a precise definition of what
+does and does not count as a red flag, and page-level source tags. The live
+ingestor has none of that. Copy those blocks into
+\code{\_ai\_extract\_unified\_financials()} and extraction accuracy improves
+immediately, with no new dependency.
+
+\textbf{2. Turn OCR back on.} The brief explicitly grades extraction from
+scanned documents. \code{PageIndexParser.\_ocr\_page()} already works; the live
+ingestor never calls it. Add the same 50-character threshold check to
+\code{\_extract\_pages()}.
+
+\textbf{3. Wire trend and stress into scoring.} Both engines exist, both are
+tested through the demo runner, and the scoring agent already has the penalty
+rules for their output. Ask the extraction prompt for \code{yearly\_revenue}
+and friends, call \code{analyze\_company\_trends()} and
+\code{run\_stress\_test()} in step 4, and pass both into \code{ScoringAgent}.
+Fix the stress-score formula while you are there.
+
+\textbf{4. Close the live-data loop.} Merge \code{enrichment\_report.live\_overrides}
+back into \code{st.session\_state.financials} before scoring, so a CIBIL
+confirmation of wilful default triggers the hard stop instead of only printing
+a warning.
+
+\section{File index}
+
+\begin{center}
+\small
+\begin{longtable}{@{}p{5.0cm}rp{7.6cm}@{}}
+\toprule
+\textbf{File} & \textbf{Lines} & \textbf{One-line summary} \\
+\midrule
+\endhead
+\file{app.py} & 1261 & Streamlit wizard, orchestration, eleven result tabs \\
+\file{main.py} & 27 & entry point: Streamlit or A2A server \\
+\file{dashboards.py} & 283 & command centre, risk intel, financial health, specialised monitor \\
+\file{agents/document\_classifier.py} & 131 & keyword scoring across eight document types \\
+\file{agents/ingestor\_agent.py} & 519 & page selection, Gemini extraction, ratio computation, merging \\
+\file{agents/cross\_reference\_agent.py} & 284 & eight cross-document fraud rules \\
+\file{agents/research\_agent.py} & 349 & Tavily search across five domains, Gemini synthesis \\
+\file{agents/scoring\_agent.py} & 1833 & anchors, Five Cs, penalties, blending, decision, sizing \\
+\file{agents/cam\_agent.py} & 40 & wrapper around the CAM generator \\
+\file{core/cam\_generator.py} & 709 & python-docx memo builder with Word PDF export \\
+\file{core/risk\_engine.py} & 618 & confidence, temporal decay, timeline, fraud, limit, divergence \\
+\file{core/ml\_credit\_model.py} & 477 & explainable logistic regression scorer \\
+\file{core/stress\_testing.py} & 611 & four scenarios plus Monte Carlo \\
+\file{core/trend\_analysis.py} & 693 & CAGR, YoY, momentum, insight generation \\
+\file{core/realtime\_integration.py} & 661 & five government/bureau API clients with mocks \\
+\file{core/databricks\_layer.py} & 495 & bronze/silver/gold lakehouse with quality checks \\
+\file{core/pdf\_parser.py} & 364 & two-pass PageIndex parser with OCR fallback \\
+\file{core/financial\_extractor.py} & 215 & source-tagged extraction with unit scaling \\
+\file{dashboards/trend\_dashboard.py} & 375 & trend charts \\
+\file{dashboards/realtime\_dashboard.py} & 376 & five live-data panels \\
+\file{dashboards/stress\_testing\_dashboard.py} & 309 & scenario charts and stress gauge \\
+\file{a2a/server.py} & 504 & Flask routes, SSE, orchestrator and six executors \\
+\file{a2a/schemas.py} & 250 & protocol dataclasses and JSON-RPC envelopes \\
+\file{a2a/task\_manager.py} & 162 & thread-safe task store and RPC dispatch \\
+\file{a2a/agent\_cards.py} & 129 & agent card definitions \\
+\file{utils/indian\_context.py} & 607 & entity detection and per-sector configuration \\
+\file{utils/prompt\_loader.py} & 39 & markdown prompt loader (unused) \\
+\file{utils/retry.py} & 34 & Gemini retry helper (unused) \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Glossary}
+
+\begin{center}
+\small
+\begin{longtable}{@{}lp{11.4cm}@{}}
+\toprule
+\textbf{Term} & \textbf{Meaning in this codebase} \\
+\midrule
+\endhead
+ALM & Asset-Liability Management; maturity buckets and liquidity gaps \\
+CAM & Credit Appraisal Memorandum, the Word/PDF deliverable \\
+CAGR & Compound annual growth rate \\
+CIN & Corporate Identity Number; characters 2--6 are the NIC industry code \\
+CIRP & Corporate Insolvency Resolution Process under the IBC \\
+CRAR & Capital to Risk-weighted Assets Ratio; RBI minimum 9\% banks, 15\% NBFCs \\
+DPD & Days past due on a credit facility \\
+DRT & Debts Recovery Tribunal \\
+DSCR & Debt Service Coverage Ratio \\
+Five Cs & Character, Capacity, Capital, Collateral, Conditions \\
+GNPA / NNPA & Gross / net non-performing assets as a percentage \\
+GSTR-1 / 2A / 3B & Outward supplies / auto-populated inward credit / summary return \\
+IBC & Insolvency and Bankruptcy Code, 2016 \\
+ICR & Interest Coverage Ratio, EBITDA over finance cost \\
+IRAC & Income Recognition and Asset Classification, the RBI norms \\
+ITC & Input Tax Credit under GST \\
+MCA & Ministry of Corporate Affairs \\
+NCLT & National Company Law Tribunal \\
+NIM & Net Interest Margin \\
+PAR & Portfolio at Risk, bucketed by days overdue \\
+RPT & Related-party transactions \\
+SFIO & Serious Fraud Investigation Office \\
+Wilful defaulter & RBI classification for a borrower who can pay but does not \\
+\bottomrule
+\end{longtable}
+\end{center}

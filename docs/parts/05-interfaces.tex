@@ -1,0 +1,413 @@
+% ==================================================================
+\chapter{Dashboards}
+% ==================================================================
+
+Visualisation is split across two things with the same name, which is the
+project's most confusing piece of packaging: \file{dashboards.py} (a module,
+four render functions) and \file{dashboards/} (a package, three more render
+functions plus a shim that re-exports the module's four).
+
+\section{The re-export shim}
+
+\begin{lstlisting}[style=py]
+# dashboards/__init__.py
+_exec_globals = {"__name__": "dashboards._py"}
+exec(compile(open("dashboards.py", "rb").read(), "dashboards.py", "exec"),
+     _exec_globals)
+
+for _name in ["render_credit_command_center", "render_risk_intelligence",
+              "render_financial_health", "render_specialized_monitor"]:
+    globals()[_name] = _exec_globals[_name]
+
+from dashboards.trend_dashboard      import render_trend_analysis, render_trend_summary_card
+from dashboards.realtime_dashboard   import render_live_data_panel, render_live_data_summary
+from dashboards.stress_testing_dashboard import render_stress_testing, render_stress_summary_card
+\end{lstlisting}
+
+A package directory named \code{dashboards} shadows a module named
+\code{dashboards.py}, so the ordinary import can never reach the module. Rather
+than rename either, the package reads the file off disk and executes it. It
+works, and it gives \file{app.py} a single clean import --- but it depends on
+the process working directory, it defeats every static analyser, and it
+re-executes the module body at import time.
+
+\begin{notebox}[title=The clean fix]
+Move the four functions from \file{dashboards.py} into
+\file{dashboards/core\_dashboards.py}, delete the root module, and replace the
+\code{exec} with a normal relative import. Nothing else has to change ---
+\file{app.py} imports the same names either way.
+\end{notebox}
+
+\section{The seven panels}
+
+\subsection{Credit Risk Command Center}
+
+Three columns: a Plotly gauge for the credit score with coloured bands
+(red under 40, amber to 60, yellow to 75, green above), a second gauge for the
+ML lending probability, and an HTML card showing the rating with a
+decision-coloured badge, the limit and the rate. Below that, a radar chart of
+the Five Cs against a 0--100 axis and a text breakdown of each category's
+point contribution, with a warning row when a penalty was applied.
+
+\begin{lstlisting}[style=py]
+fig = go.Figure(go.Indicator(
+    mode="gauge+number+delta", value=_safe_float(score),
+    title={"text": "Credit Score"},
+    gauge={"axis": {"range": [0, 100]}, "bar": {"color": VIVRITI_BLUE},
+           "steps": [{"range": [0, 40],   "color": "#fadbd8"},
+                     {"range": [40, 60],  "color": "#fdebd0"},
+                     {"range": [60, 75],  "color": "#fef9e7"},
+                     {"range": [75, 100], "color": "#d5f5e3"}],
+           "threshold": {"line": {"color": RED, "width": 4}, "value": 50}},
+    number={"suffix": "/100"}))
+\end{lstlisting}
+
+The threshold line at 50 is the reject boundary, drawn so the analyst sees how
+close the score is to it.
+
+\subsection{Risk Intelligence Monitor}
+
+Pre-cognitive signal cards first, colour-coded by impact, then three metrics
+(signal count, fraud risk, litigation risk), then each risk signal in an
+expander showing its description, source and confidence, then the timeline.
+
+\subsection{Financial Health Analyzer}
+
+Four headline metrics, four ratios, and the credit-limit optimiser output with
+its full breakdown printed line by line.
+
+\subsection{Specialized Monitor}
+
+Renders the four specialised document types when they exist. It looks in two
+places for each, because merge behaviour varies:
+
+\begin{lstlisting}[style=py]
+def get_data(key):
+    return financials.get(key) or financials.get("merged_all", {}).get(key) or {}
+\end{lstlisting}
+
+Shareholding becomes a donut chart, ALM shows cumulative gap and net gap
+percent, borrowings become a bar chart per lender, and portfolio cuts show
+GNPA.
+
+\subsection{Trend, Stress and Live Data}
+
+The three package modules. \code{render\_trend\_analysis} draws revenue/EBITDA/PAT
+lines, margin bars, leverage combos, a CAGR bar chart and a momentum gauge.
+\code{render\_stress\_testing} draws scenario comparisons and a stress gauge.
+\code{render\_live\_data\_panel} lays out five tabs, one per data source, and
+\code{render\_live\_data\_summary} condenses the profile into risk level, CIBIL
+score and the manual-review flag.
+
+\section{Shared conventions}
+
+Every dashboard module redeclares the same palette constants and a defensive
+float parser --- LLM output frequently arrives as \code{"1,234"},
+\code{"\rupee{}1234"} or, occasionally, a list:
+
+\begin{lstlisting}[style=py]
+def _safe_float(val) -> float:
+    if val is None: return 0.0
+    try:
+        if isinstance(val, (list, dict)): return 0.0
+        return float(str(val).replace(",", "").replace("₹", "").strip())
+    except (ValueError, TypeError):
+        return 0.0
+\end{lstlisting}
+
+% ==================================================================
+\chapter{The A2A Protocol Server}
+% ==================================================================
+
+The \file{a2a/} package makes Intelli-Credit callable by other software.
+It implements Google's Agent-to-Agent protocol: agent cards at well-known URLs,
+JSON-RPC 2.0 over HTTP, a task lifecycle, artifacts, and Server-Sent Events for
+long-running work. This is what turns a demo into ``credit as a service''.
+
+\section{Four files}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{8.4cm}@{}}
+\toprule
+\textbf{File} & \textbf{Lines} & \textbf{Responsibility} \\
+\midrule
+\file{schemas.py} & 250 & dataclasses for Task, Message, Artifact, AgentCard, JSON-RPC envelopes, error codes \\
+\file{task\_manager.py} & 162 & thread-safe task store, state history, RPC method dispatch \\
+\file{agent\_cards.py} & 129 & one card per agent plus the aggregated orchestrator card \\
+\file{server.py} & 504 & Flask routes, SSE streaming, six agent executors and the orchestrator \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Task lifecycle}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=16mm]
+\node[boxn] (sub) {\code{submitted}};
+\node[box,right=of sub] (wrk) {\code{working}};
+\node[boxg,above right=8mm and 14mm of wrk] (inp) {\code{input-required}};
+\node[boxgr,right=26mm of wrk] (cmp) {\code{completed}};
+\node[boxr,below=10mm of cmp] (fail) {\code{failed}};
+\node[boxr,below=10mm of wrk] (can) {\code{canceled}};
+\draw[fl](sub)--(wrk);
+\draw[fl](wrk)--(cmp);
+\draw[fl](wrk)--(fail);
+\draw[fl](wrk)--(can);
+\draw[fl](wrk)--(inp);
+\draw[fl](inp) to[out=0,in=90] (cmp.north);
+\node[lbl,below=1mm of sub] {on \code{tasks/send}};
+\node[lbl,below=1mm of cmp] {terminal};
+\node[lbl,left=1mm of can] {\code{tasks/cancel}};
+\end{tikzpicture}
+\caption{States from \code{TaskState}. \code{cancel\_task()} refuses to move a
+task out of \code{completed} or \code{failed}.}
+\end{figure}
+
+\begin{lstlisting}[style=py]
+class TaskState(str, Enum):
+    SUBMITTED      = "submitted"
+    WORKING        = "working"
+    INPUT_REQUIRED = "input-required"
+    COMPLETED      = "completed"
+    FAILED         = "failed"
+    CANCELED       = "canceled"
+\end{lstlisting}
+
+Inheriting from \code{str} means the enum serialises to JSON without a custom
+encoder --- a small choice that removes a whole class of bug.
+
+\section{Endpoints}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.6cm}@{}}
+\toprule
+\textbf{Method} & \textbf{Path} & \textbf{Purpose} \\
+\midrule
+GET & \code{/.well-known/agent.json} & orchestrator card; the discovery entry point \\
+GET & \code{/a2a/\{agent\}/agent.json} & individual agent card \\
+POST & \code{/a2a} & orchestrator JSON-RPC --- runs the full pipeline \\
+POST & \code{/a2a/\{agent\}} & single-agent JSON-RPC \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Six agents are addressable individually: \code{document\_classifier},
+\code{ingestor}, \code{cross\_reference}, \code{research}, \code{scoring},
+\code{cam\_generator}. RPC methods are \code{tasks/send}, \code{tasks/get},
+\code{tasks/cancel} and \code{tasks/sendSubscribe}.
+
+\section{A full pipeline call}
+
+\begin{lstlisting}[style=sh]
+curl -X POST http://localhost:5000/a2a \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": "req-1",
+    "method": "tasks/send",
+    "params": {
+      "message": {"role": "user",
+                  "parts": [{"type": "text", "text": "Assess Tata Motors"}]},
+      "metadata": {
+        "company_name": "Tata Motors Limited",
+        "file_paths": ["/data/tata_ar_2024.pdf"],
+        "sector": "Automobile",
+        "promoters": "Tata Sons",
+        "manual_notes": "Plant visit: capacity utilisation healthy.",
+        "loan_amount": "500",
+        "loan_purpose": "capex",
+        "extract_schema": {"ratios": true, "directors": true, "red_flags": true},
+        "custom_fields": "R&D expenses"
+      }
+    }
+  }'
+\end{lstlisting}
+
+All the interesting inputs travel in \code{metadata}; the message text is
+effectively a label. The response is a complete Task with status, message
+history and artifacts.
+
+\section{Inside the orchestrator}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  actor/.style={draw=vblue,fill=paleblue,rounded corners=2pt,minimum width=20mm,minimum height=6mm},
+  msg/.style={-{Stealth[length=2mm]},draw=vgrey},
+  ret/.style={-{Stealth[length=2mm]},draw=vgrey,dashed},
+]
+\node[actor] (c)  at (0,0)    {Client};
+\node[actor] (f)  at (3.6,0)  {Flask route};
+\node[actor] (tm) at (7.2,0)  {TaskManager};
+\node[actor] (ex) at (11.0,0) {Executors};
+
+\foreach \n in {c,f,tm,ex} \draw[vgrey!45,dashed] (\n.south) -- ++(0,-9.4);
+
+\draw[msg] (0,-0.9) -- node[above]{POST /a2a} (3.6,-0.9);
+\draw[msg] (3.6,-1.5) -- node[above]{handle\_jsonrpc} (7.2,-1.5);
+\draw[msg] (7.2,-1.95) -- ++(0.8,0) -- ++(0,-0.4) -- ++(-0.8,0);
+\node[anchor=west,align=left] at (8.15,-2.15) {create\_task\\SUBMITTED};
+\draw[msg] (7.2,-2.7) -- node[above]{execute\_fn(task)} (11.0,-2.7);
+
+\draw[ret] (11.0,-3.4) -- node[above,align=center]{WORKING: ``Ingesting documents''} (7.2,-3.4);
+\draw[ret] (11.0,-4.1) -- node[above,align=center]{artifact: financials} (7.2,-4.1);
+\draw[ret] (11.0,-4.8) -- node[above,align=center]{WORKING: ``Researching''} (7.2,-4.8);
+\draw[ret] (11.0,-5.5) -- node[above,align=center]{artifact: research} (7.2,-5.5);
+\draw[ret] (11.0,-6.2) -- node[above,align=center]{artifact: scoring} (7.2,-6.2);
+\draw[ret] (11.0,-6.9) -- node[above,align=center]{artifact: cam\_document (+pdf)} (7.2,-6.9);
+\draw[ret] (11.0,-7.6) -- node[above]{COMPLETED} (7.2,-7.6);
+\draw[ret] (7.2,-8.3) -- node[above]{task.to\_dict()} (3.6,-8.3);
+\draw[ret] (3.6,-9.0) -- node[above]{JSON-RPC result} (0,-9.0);
+\end{tikzpicture}
+\caption{\code{\_execute\_orchestrator} reports progress by updating task status
+and attaching an artifact after each stage.}
+\end{figure}
+
+The executor mirrors the Streamlit pipeline exactly --- ingest, cross-reference,
+research, score, blend with ML, generate the CAM --- with every stage wrapped so
+one failure does not abort the run:
+
+\begin{lstlisting}[style=py]
+task_manager.update_status(task.id, TaskState.WORKING,
+    message=create_agent_message("Ingesting documents..."))
+try:
+    financials = IngestorAgent(file_paths=file_paths, entity_type=pre_entity_type,
+                               extract_schema=extract_schema,
+                               custom_fields=custom_fields).run()
+    results["financials"] = financials
+    task_manager.add_artifact(task.id, create_data_artifact(
+        "financials", financials, "Extracted financial data"))
+except Exception as e:
+    results["financials"] = {}
+    task_manager.add_message(task.id, create_agent_message(f"Ingestor error: {e}"))
+\end{lstlisting}
+
+The finished CAM comes back as a file artifact with a proper MIME type:
+
+\begin{lstlisting}[style=py]
+task_manager.add_artifact(task.id, Artifact(
+    name="cam_document",
+    parts=[{"type": "file", "file_uri": cam_path,
+            "mime_type": "application/vnd.openxmlformats-officedocument."
+                         "wordprocessingml.document"}],
+    description="Credit Appraisal Memorandum"))
+\end{lstlisting}
+
+\section{Streaming with SSE}
+
+\code{tasks/sendSubscribe} runs the pipeline on a background thread and streams
+status events to the client through a queue, with a ping every 300 seconds so
+proxies do not time the connection out:
+
+\begin{lstlisting}[style=py]
+def generate():
+    while True:
+        try:
+            event_type, payload = event_queue.get(timeout=300)
+            if event_type == "done":
+                yield "event: close\ndata: {}\n\n"
+                break
+            if payload:
+                yield f"event: status\ndata: {json.dumps(payload.to_dict())}\n\n"
+        except queue.Empty:
+            yield "event: ping\ndata: {}\n\n"
+
+return Response(generate(), mimetype="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+\end{lstlisting}
+
+\code{X-Accel-Buffering: no} disables nginx response buffering, without which
+SSE arrives in one lump at the end.
+
+\section{Calling a single agent}
+
+Any stage can be used on its own, which is what makes this a platform rather
+than a monolith. Research on one company, no documents required:
+
+\begin{lstlisting}[style=sh]
+curl -X POST http://localhost:5000/a2a/research \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":"r1","method":"tasks/send",
+       "params":{"message":{"role":"user","parts":[{"type":"text",
+                            "text":"Research"}]},
+                 "metadata":{"company_name":"Bajaj Finance Limited",
+                             "sector":"NBFC / Financial Services"}}}'
+\end{lstlisting}
+
+Scoring on financials you already hold:
+
+\begin{lstlisting}[style=sh]
+curl -X POST http://localhost:5000/a2a/scoring \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":"s1","method":"tasks/send",
+       "params":{"message":{"role":"user","parts":[{"type":"text","text":"Score"}]},
+                 "metadata":{"company_name":"Acme Steel",
+                             "financials":{"revenue_crores":820,
+                                           "ebitda_crores":145,
+                                           "debt_equity_ratio":0.46,
+                                           "interest_coverage_ratio":4.9},
+                             "research":{},
+                             "manual_notes":"Site visit clean."}}}'
+\end{lstlisting}
+
+The scoring executor detects the entity type from the metadata, runs the agent,
+and --- if research was supplied --- also runs the ML model and returns the
+blended recommendation.
+
+\section{Agent cards}
+
+Each card declares a name, description, URL, capabilities and skills. The
+orchestrator card aggregates every child skill, so one discovery request tells a
+caller everything the platform can do:
+
+\begin{lstlisting}[style=py]
+def get_orchestrator_card() -> AgentCard:
+    child_skills = []
+    for card in AGENT_CARDS.values():
+        child_skills.extend(card.skills)
+    return AgentCard(
+        name="Intelli-Credit Orchestrator",
+        description=("AI-powered corporate credit appraisal engine. Orchestrates "
+                     "6 specialised agents to analyse financial documents, research "
+                     "public intelligence, score creditworthiness, and generate "
+                     "Credit Appraisal Memos for Indian NBFC lending decisions."),
+        url="http://localhost:5000/a2a",
+        capabilities=AgentCapabilities(streaming=True, state_transition_history=True),
+        skills=child_skills,
+        provider={"organization": "DOMINIX", "url": ""})
+\end{lstlisting}
+
+Cards serialise with camelCase keys (\code{defaultInputModes},
+\code{defaultOutputModes}) to match the specification, while the Python
+dataclass fields stay snake\_case.
+
+\section{Error codes}
+
+\begin{center}
+\small
+\begin{tabular}{@{}rll@{}}
+\toprule
+\textbf{Code} & \textbf{Meaning} & \textbf{Raised when} \\
+\midrule
+$-32001$ & Task not found & unknown task id on \code{tasks/get} or \code{tasks/cancel} \\
+$-32002$ & Task not cancelable & the task already completed or failed \\
+$-32600$ & Invalid request & body is not JSON \\
+$-32601$ & Method not found & an RPC method outside the supported four \\
+$-32602$ & Invalid params & reserved \\
+$-32603$ & Internal error & reserved \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{gotcha}[title=Production gaps]
+Agent cards advertise \code{\{"schemes": ["bearer"]\}} but no route checks a
+token. Tasks live in an in-process dictionary, so a restart loses them and two
+workers cannot share them. File artifacts return local filesystem paths, which
+only helps a client on the same machine. And \code{app.run()} is Flask's
+development server. None of that matters for a hackathon demo; all of it
+matters before anyone points a core banking system at it.
+\end{gotcha}

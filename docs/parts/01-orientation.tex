@@ -1,0 +1,380 @@
+% ==================================================================
+\chapter{What Intelli-Credit Is}
+% ==================================================================
+
+\section{The problem it was built for}
+
+A credit manager at an Indian NBFC who wants to lend \rupee{}50 crore to a
+mid-sized manufacturer has to read a 500-page annual report, reconcile GST
+returns against bank statements, search for NCLT cases and SEBI orders, form a
+view on the promoter, and then write a Credit Appraisal Memo (CAM) that a
+committee can sign. The hackathon brief in \file{ps.txt} calls this the ``data
+paradox'': more information than ever, and still weeks per file.
+
+Intelli-Credit compresses that into one session in a browser. You give it
+documents and a loan request; it gives you back a scored, explained decision and
+a formatted Word/PDF memo. The brief asked for three pillars, and the repository
+maps onto them almost one-to-one:
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{4.6cm}p{4.4cm}p{5.2cm}@{}}
+\toprule
+\textbf{Brief asks for} & \textbf{Built as} & \textbf{Lives in} \\
+\midrule
+Multi-format data ingestor & Classifier + ingestor agents with VectorLess page
+selection & \file{agents/document\_classifier.py}, \file{agents/ingestor\_agent.py} \\
+GST vs.\ bank cross-leverage to catch circular trading &
+Rule-based cross-reference engine & \file{agents/cross\_reference\_agent.py} \\
+Web-scale secondary research & Tavily search across five intelligence domains,
+synthesised by Gemini & \file{agents/research\_agent.py} \\
+Primary insight from the credit officer & ``Reviewer Desk'' free-text box that
+re-scores and regenerates the memo & \file{app.py} (bottom of results page) \\
+Explainable recommendation engine & Five Cs rule score blended 55/45 with a
+logistic-regression model & \file{agents/scoring\_agent.py}, \file{core/ml\_credit\_model.py} \\
+The CAM itself (Word/PDF) & \code{python-docx} builder with a Word-to-PDF
+export step & \file{core/cam\_generator.py} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{The one-paragraph version of how it works}
+
+You fill in a company name and loan request, upload PDFs, confirm what each
+document is, and hit run. Every PDF gets classified by keyword scoring. An
+ingestor picks the pages worth reading --- not all 500 --- and asks Gemini to
+return one JSON object of financials. A cross-reference pass compares revenue
+figures across documents looking for mismatches. A research agent searches the
+open web for news, promoter history, MCA filings, court cases, and sector
+regulation, then folds the snippets into a structured risk report. A scoring
+agent computes ratio ``floors'' mathematically, asks Gemini to score the Five Cs
+but forbids it from scoring below those floors, subtracts penalties for
+confirmed risk events, blends the result with a logistic regression score, and
+emits a decision, a loan amount, a rate and a tenure. Finally a document
+generator turns all of it into a CAM.
+
+\begin{notebox}[title=A design idea worth naming]
+The scoring agent never lets the language model set the final number. Gemini
+scores the five categories, but ratio-derived floors clamp those scores, a
+deterministic penalty engine subtracts points, and the decision thresholds and
+loan-sizing formulas are plain Python. Six lines near the end of
+\code{generate\_recommendation()} overwrite whatever the model returned for
+decision, score, rating, amount, rate and tenure. The LLM writes prose and
+judgement; arithmetic decides.
+\end{notebox}
+
+% ==================================================================
+\chapter{Running It}
+% ==================================================================
+
+\section{What you need first}
+
+\begin{itemize}
+  \item Python 3.10 or newer (\file{.python-version} pins 3.10).
+  \item A Gemini API key and a Tavily API key.
+  \item Optional: Microsoft Word on the host, if you want the CAM exported to
+        PDF. Without it the \code{.docx} still generates and the PDF button
+        stays disabled.
+  \item Optional: Tesseract OCR, only used by \file{core/pdf\_parser.py}, which
+        is not on the live path (see Section~\ref{sec:vectorless-alt}).
+\end{itemize}
+
+\section{Install and launch}
+
+\begin{lstlisting}[style=sh]
+git clone https://github.com/charansaiponnada/VIVIRITY
+cd VIVIRITY
+uv sync                      # or: pip install -r requirements.txt
+\end{lstlisting}
+
+Create a \file{.env} in the project root:
+
+\begin{lstlisting}[style=sh]
+GEMINI_API_KEY=your_gemini_key
+TAVILY_API_KEY=your_tavily_key
+
+# optional switches
+OPTIMIZED_API_FLOW=true      # fewer LLM/search calls; default true
+REALTIME_MOCK_MODE=true      # live-data tab returns fixtures; default true
+\end{lstlisting}
+
+Two entry points, and they are independent:
+
+\begin{lstlisting}[style=sh]
+streamlit run app.py         # the analyst UI, port 8501
+python main.py a2a           # the agent-to-agent API server, port 5000
+python main.py a2a 8080      # ... on a different port
+\end{lstlisting}
+
+\file{main.py} is 27 lines and does nothing except route those two cases:
+
+\begin{lstlisting}[style=py]
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "a2a":
+        from a2a.server import run_a2a_server
+        port = int(sys.argv[2]) if len(sys.argv) > 2 else 5000
+        run_a2a_server(port=port)
+    else:
+        print("Intelli-Credit | AI-Powered Corporate Credit Appraisal Engine")
+        ...
+\end{lstlisting}
+
+The UI can also start the A2A server for you: there is a button in the sidebar
+and another on the \emph{A2A} tab that spawns \code{run\_a2a\_server} on a
+daemon thread inside the Streamlit process.
+
+\begin{gotcha}[title=Run it from the project root]
+\file{dashboards/\_\_init\_\_.py} calls \code{open("dashboards.py")} with a
+relative path to load the sibling module of the same name. Launch Streamlit
+from anywhere other than the repository root and the import fails with
+\code{FileNotFoundError}. Chapter~\ref{ch:reference} explains why that file
+exists at all.
+\end{gotcha}
+
+\section{The devcontainer}
+
+\file{.devcontainer/devcontainer.json} uses the Microsoft Python 3.11 image,
+installs \file{requirements.txt}, forwards port 8501 and auto-launches
+Streamlit with CORS and XSRF protection off --- fine for Codespaces, not
+something to copy into a deployment.
+
+% ==================================================================
+\chapter{Map of the Repository}
+% ==================================================================
+
+\section{Directory tree}
+
+\begin{lstlisting}[style=sh]
+VIVIRITY/
+├── app.py                      # 1,261 lines - the whole Streamlit UI
+├── main.py                     # entry point router
+├── dashboards.py               # 4 dashboards (command centre, risk, health, specialised)
+├── agents/                     # the six pipeline agents
+│   ├── document_classifier.py  # keyword scoring -> doc type
+│   ├── ingestor_agent.py       # page selection + Gemini extraction
+│   ├── cross_reference_agent.py# fraud checks across documents
+│   ├── research_agent.py       # Tavily search + Gemini synthesis
+│   ├── scoring_agent.py        # 1,833 lines - Five Cs, penalties, decision
+│   └── cam_agent.py            # thin wrapper over the CAM generator
+├── core/                       # engines the agents call
+│   ├── risk_engine.py          # penalty maths, timeline, fraud, limit optimiser
+│   ├── ml_credit_model.py      # logistic regression scorer
+│   ├── cam_generator.py        # python-docx report builder
+│   ├── stress_testing.py       # scenarios + Monte Carlo
+│   ├── trend_analysis.py       # CAGR, YoY, momentum
+│   ├── realtime_integration.py # MCA/GST/CIBIL/RBI/NCLT clients (mock by default)
+│   ├── databricks_layer.py     # bronze/silver/gold lakehouse on local JSON
+│   ├── pdf_parser.py           # two-pass PageIndex parser (not on live path)
+│   └── financial_extractor.py  # consumer of the above (not on live path)
+├── dashboards/                 # extra Streamlit panels + re-export shim
+│   ├── trend_dashboard.py
+│   ├── stress_testing_dashboard.py
+│   └── realtime_dashboard.py
+├── a2a/                        # Google Agent-to-Agent protocol
+│   ├── schemas.py              # Task, Message, Artifact, AgentCard, JSON-RPC
+│   ├── task_manager.py         # thread-safe task store + RPC dispatch
+│   ├── agent_cards.py          # one card per agent
+│   └── server.py               # Flask app, SSE streaming, executors
+├── utils/
+│   ├── indian_context.py       # entity types, KPI configs, rate tables
+│   ├── prompt_loader.py        # markdown prompt loader (unused today)
+│   └── retry.py                # retry helper (unused today)
+├── prompts/                    # markdown prompt templates by agent
+├── demo_data/                  # approve/conditional/reject fixtures + generators
+├── databricks_lakehouse/       # committed bronze/gold JSON + audit logs
+├── outputs/                    # generated CAMs land here
+└── ps.txt                      # the original hackathon problem statement
+\end{lstlisting}
+
+\section{Sizes, so you know where the weight is}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrl@{}}
+\toprule
+\textbf{File} & \textbf{Lines} & \textbf{Why it is that big} \\
+\midrule
+\file{agents/scoring\_agent.py} & 1{,}833 & Five Cs prompt, 25+ penalty rules, anchors, blending \\
+\file{app.py} & 1{,}261 & Four wizard steps plus eleven result tabs \\
+\file{core/cam\_generator.py} & 709 & One method per Word section, plus table styling \\
+\file{core/trend\_analysis.py} & 693 & Dataclasses for every intermediate result \\
+\file{core/realtime\_integration.py} & 661 & Five API clients, each with a mock twin \\
+\file{utils/indian\_context.py} & 607 & Four entity types $\times$ five config tables \\
+\file{core/risk\_engine.py} & 618 & Six independent analytics functions \\
+\file{core/stress\_testing.py} & 611 & Four scenarios + Monte Carlo + chart shims \\
+\file{agents/ingestor\_agent.py} & 519 & Eight document-type extractors \\
+\file{a2a/server.py} & 504 & Six agent executors plus the orchestrator \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ==================================================================
+\chapter{Architecture}
+% ==================================================================
+
+\section{The pipeline end to end}
+
+Figure~\ref{fig:pipeline} is the shape of a single analysis run. Everything
+above the dashed line happens in the browser; everything below runs
+synchronously inside the Streamlit process while a status panel streams log
+lines to the user.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm]
+
+% wizard row
+\node[boxg,minimum width=27mm] (s1) {Step 1\\\scriptsize Entity \& loan};
+\node[boxg,minimum width=27mm,right=of s1] (s2) {Step 2\\\scriptsize Upload};
+\node[boxg,minimum width=27mm,right=of s2] (s3) {Step 3\\\scriptsize Review + schema};
+\node[boxg,minimum width=27mm,right=of s3] (s4) {Step 4\\\scriptsize Run};
+\draw[fl] (s1)--(s2); \draw[fl] (s2)--(s3); \draw[fl] (s3)--(s4);
+
+\coordinate (mid) at ($(s2.east)!0.5!(s3.west)$);
+\draw[dashed,vgrey] ([yshift=-7mm]s1.south west) -- ([yshift=-7mm]s4.south east);
+\node[lbl,anchor=west] at ([yshift=-4.6mm,xshift=1mm]s1.south west) {browser};
+\node[lbl,anchor=east] at ([yshift=-9.5mm,xshift=-1mm]s4.south east) {pipeline};
+
+% pipeline column
+\node[box,minimum width=52mm,below=16mm of s2.south] (cls) {\textbf{DocumentClassifier}\\\scriptsize keyword score $\rightarrow$ doc type};
+\node[box,minimum width=52mm,below=of cls] (ing) {\textbf{IngestorAgent}\\\scriptsize page selection + Gemini $\rightarrow$ financials};
+\node[box,minimum width=52mm,below=of ing] (xrf) {\textbf{CrossReferenceAgent}\\\scriptsize revenue/ITC/cash mismatch flags};
+\node[box,minimum width=52mm,below=of xrf] (res) {\textbf{ResearchAgent}\\\scriptsize Tavily $\times$5 domains + synthesis};
+\node[box,minimum width=52mm,below=of res] (enr) {\code{\_enrich\_financials()}\\\scriptsize backfill gaps, record source of each field};
+\node[box,minimum width=52mm,below=of enr] (sco) {\textbf{ScoringAgent}\\\scriptsize anchors, Five Cs, penalties, decision};
+\node[boxn,minimum width=34mm,right=22mm of sco] (ml) {\textbf{MLCreditModel}\\\scriptsize logistic regression};
+\node[box,minimum width=52mm,below=of sco] (cam) {\textbf{CAMAgent}\\\scriptsize python-docx $\rightarrow$ .docx (+ .pdf)};
+
+\draw[fl] (s4.south) .. controls +(0,-6mm) and +(0,10mm) .. (cls.north);
+\draw[fl] (cls)--(ing); \draw[fl] (ing)--(xrf); \draw[fl] (xrf)--(res);
+\draw[fl] (res)--(enr); \draw[fl] (enr)--(sco); \draw[fl] (sco)--(cam);
+\draw[fl] (ml.west) -- node[lbl,above,pos=0.5]{55/45 blend} (sco.east);
+
+% outputs
+\node[boxgr,minimum width=30mm,below=14mm of cam.south,xshift=-19mm] (out1) {CAM .docx / .pdf};
+\node[boxgr,minimum width=30mm,below=14mm of cam.south,xshift=19mm] (out2) {JSON audit export};
+\draw[fl] (cam.south) .. controls +(0,-6mm) and +(0,7mm) .. (out1.north);
+\draw[fl] (cam.south) .. controls +(0,-6mm) and +(0,7mm) .. (out2.north);
+
+% side rail: dashboards
+\node[boxn,minimum width=32mm,left=14mm of xrf] (dash) {\textbf{11 result tabs}\\\scriptsize dashboards.py +\\\scriptsize dashboards/ package};
+\draw[fld] (sco.west) -- ++(-30mm,0) |- (dash.south);
+\end{tikzpicture}
+\caption{One analysis run, from wizard to memo. Solid arrows are data flow;
+the dashed arrow is rendering.}
+\label{fig:pipeline}
+\end{figure}
+
+\section{Who imports whom}
+
+The dependency graph is shallow on purpose --- agents depend on core, core
+depends on nothing inside the project except \file{utils/indian\_context.py}.
+Nothing in \file{core/} imports an agent, so the engines stay testable on their
+own (\file{demo\_data/run\_case\_decisions.py} exploits exactly that).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=8mm and 12mm]
+\node[boxg,minimum width=26mm] (app) {\file{app.py}};
+\node[boxg,minimum width=30mm,right=30mm of app] (a2a) {\file{a2a/server.py}};
+\node[boxn,minimum width=30mm,left=22mm of app] (dashp)
+  {\textbf{dashboards}\\\scriptsize module + package};
+
+\node[box,minimum width=104mm,below=12mm of app,xshift=15mm,align=center] (agents)
+  {\textbf{agents/}\\\scriptsize classifier · ingestor · cross-reference · research · scoring · cam};
+
+\node[box,minimum width=104mm,below=10mm of agents,align=center] (core)
+  {\textbf{core/}\\\scriptsize risk\_engine · ml\_credit\_model · cam\_generator\\
+   \scriptsize stress\_testing · trend\_analysis · databricks\_layer};
+
+\node[boxn,minimum width=70mm,below=12mm of core,align=center] (utils)
+  {\file{utils/indian\_context.py}\\\scriptsize entity configs, rate tables, dedup};
+
+\draw[fl] (app)--(agents); \draw[fl] (a2a)--(agents);
+\draw[fl] (agents)--(core);
+\draw[fl] (core)--(utils);
+\draw[fl] (dashp.south) |- ++(0,-46mm) -| (utils.west);
+\draw[fl] (app.west)--(dashp.east);
+\end{tikzpicture}
+\caption{Import direction. Arrows point from importer to imported.}
+\end{figure}
+
+\section{Where the external calls happen}
+
+Four things reach outside the process. Knowing which is which matters when a
+run is slow or a key is missing.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{3.2cm}p{3.4cm}p{7.6cm}@{}}
+\toprule
+\textbf{Service} & \textbf{Called from} & \textbf{Behaviour without a key} \\
+\midrule
+Gemini 2.5 Flash & ingestor, cross-reference, research, scoring &
+\code{genai.Client} constructs, calls fail, every agent catches and returns an
+empty or ``scoring failed'' structure \\
+Tavily search & research agent only &
+\code{TAVILY\_AVAILABLE} guard returns \code{\{\}} and the synthesis prompt runs
+on nothing \\
+MCA / GST / CIBIL / RBI / NCLT & live-data tab &
+\code{REALTIME\_MOCK\_MODE} defaults to true, so fixtures are returned and
+nothing leaves the machine \\
+Microsoft Word (COM) & CAM PDF export &
+\code{docx2pdf} import fails, \code{last\_pdf\_path} stays \code{None}, UI
+disables the PDF button \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection*{The retry pattern, copied four times}
+
+Four modules define their own private \code{\_gemini\_with\_retry}. They are
+near-identical: five attempts, exponential backoff, and on the last attempt the
+model silently downgrades to \code{gemini-2.0-flash-lite}.
+
+\begin{lstlisting}[style=py]
+def _gemini_with_retry(client, model, contents,
+                       max_retries=5, fallback="gemini-2.0-flash-lite"):
+    for attempt in range(max_retries):
+        current_model = fallback if attempt == max_retries - 1 else model
+        try:
+            return client.models.generate_content(model=current_model,
+                                                  contents=contents)
+        except ServerError:                       # 503 overloaded
+            if attempt == max_retries - 1: raise
+            time.sleep(8 * (2 ** min(attempt, 3)))
+        except ClientError as e:                  # 429 rate limited
+            if "429" in str(e):
+                if attempt == max_retries - 1: raise
+                time.sleep(10 * (2 ** min(attempt, 3)))
+            else:
+                raise
+\end{lstlisting}
+
+\file{utils/retry.py} holds a fifth, slightly different version that nothing
+imports. If you consolidate these, that file is the natural home.
+
+\section{The \code{OPTIMIZED\_API\_FLOW} switch}
+
+This environment variable defaults to \code{true} and quietly changes three
+behaviours. It exists because a hackathon demo on a free API tier cannot afford
+twelve searches and six generations per run.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{4.2cm}p{5.0cm}p{5.0cm}@{}}
+\toprule
+& \textbf{\code{true} (default)} & \textbf{\code{false}} \\
+\midrule
+Research searches & 5 queries, 2 results each & 12 queries, 3 results each \\
+Cross-reference AI pass & skipped entirely (\code{return []}) & extra Gemini
+forensic call \\
+Recommendation prose & template string built in Python & Gemini writes the
+rationale and conditions \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With the switch on, a full run makes roughly four Gemini calls (extraction,
+Five Cs, SWOT, and whatever the ingestor needs per document) and five Tavily
+searches.

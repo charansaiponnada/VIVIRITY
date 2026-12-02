@@ -1,0 +1,933 @@
+% ==================================================================
+\chapter{The Risk Engine}
+% ==================================================================
+
+\file{core/risk\_engine.py} holds six independent analytics that the scoring
+agent calls but does not own. Everything here is a pure function over
+dictionaries --- no API keys, no I/O --- which makes it the easiest part of the
+codebase to test.
+
+\section{Five dataclasses that carry the results}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{10.8cm}@{}}
+\toprule
+\textbf{Dataclass} & \textbf{Fields worth knowing} \\
+\midrule
+\code{RiskSignal} & \code{signal\_type}, \code{category}, \code{source},
+\code{sources\_found}, \code{confidence}, \code{severity}, \code{event\_year},
+\code{base\_penalty}, \code{confidence\_factor}, \code{temporal\_factor},
+\code{adjusted\_penalty} \\
+\code{TimelineEvent} & \code{year}, \code{event}, \code{category}, \code{impact} \\
+\code{FraudSignal} & \code{signal\_type}, \code{severity}, \code{description},
+\code{evidence}, \code{metric\_value} \\
+\code{CreditLimitResult} & \code{approved\_limit}, \code{debt\_service\_capacity},
+\code{sector\_adjustment}, \code{collateral\_coverage}, \code{breakdown} \\
+\code{DivergenceReport} & \code{rule\_score}, \code{ml\_score}, \code{divergence\_points},
+\code{severity}, \code{explanation}, \code{action}, \code{factors} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each has \code{to\_dict()} via \code{dataclasses.asdict}, so results serialise
+straight into the session state and the JSON audit export.
+
+\section{Confidence and time decay}
+
+\begin{lstlisting}[style=py]
+def compute_confidence(sources_found: int) -> tuple[str, float]:
+    if sources_found >= 3: return "HIGH",   1.0
+    elif sources_found == 2: return "MEDIUM", 0.7
+    else:                    return "LOW",    0.4
+
+def compute_temporal_factor(event_year: int | None) -> float:
+    if event_year is None: return 1.0      # unknown age -> assume recent
+    age = CURRENT_YEAR - event_year
+    if age > 3:   return 0.25
+    elif age >= 1: return 0.50
+    else:          return 1.0
+\end{lstlisting}
+
+The \code{None} case defaulting to 1.0 is the conservative choice: an undated
+allegation is treated as current until proven stale. Event years are scraped
+out of the research summaries with a plain \code{\textbackslash b(20[0-2]\textbackslash d)\textbackslash b}
+regex, taking the first match.
+
+\section{Timeline extraction}
+
+\code{extract\_timeline()} walks eight known research booleans, looks for years
+in the relevant summary text, and emits a dated event for each; if no year is
+found it dates the event to the current year so it still appears. It also
+scrapes \code{positive\_signals} and \code{risk\_signals} lists for years,
+adds any external credit rating as a positive event, and appends the latest
+revenue figure as a neutral marker. Deduplication is on
+\code{(year, event[:40])}, and the list is sorted by year.
+
+\section{Pre-cognitive signals}
+
+The most interesting function in the file, and the only one that tries to look
+forward instead of back. Five leading indicators, each with a stated reason for
+why it predicts stress:
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{3.0cm}p{3.2cm}p{7.6cm}@{}}
+\toprule
+\textbf{Signal} & \textbf{Detected from} & \textbf{Why it leads} \\
+\midrule
+Auditor resignation (CRITICAL) & \code{red\_flags.auditor\_resigned} &
+Sudden auditor changes often precede restatements or fraud discovery \\
+Promoter share pledge (HIGH) & ``pledge'' or ``margin call'' in the promoter summary &
+Personal liquidity stress; risk of forced sell-offs \\
+Rating watch or downgrade (HIGH) & ``negative outlook'', ``watchlist'',
+``downgrade'' in the news summary & Direct leading indicator of rising default risk \\
+Sector headwinds (MEDIUM) & ``headwinds'', ``regulatory tightening'',
+``slowdown'' & Sector-wide pressure on future repayment capacity \\
+Current ratio $<$ 1.0 (HIGH) & the extracted ratio &
+Current liabilities exceed current assets --- technical default risk \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These do not change the score. They render as cards on the Risk Intelligence
+tab and as a table in the CAM, which is the right treatment for signals that
+are suggestive rather than confirmed.
+
+\begin{gotcha}[title=One of the five reads the wrong key]
+The sector check looks at \code{research.get("sector\_regulatory", \{\})}, but
+the research agent emits that domain as \code{sector\_headwinds}. The lookup
+returns an empty dict, so the sector headwind signal never fires. A one-word
+fix in \file{core/risk\_engine.py}.
+\end{gotcha}
+
+\section{Fraud detection}
+
+Six pattern checks over the financials, cross-reference flags and research:
+
+\begin{itemize}
+  \item \textbf{Revenue--cashflow divergence} --- revenue growing above 10\%
+        while PAT is negative.
+  \item \textbf{GST flags} --- any \code{REVENUE\_MISMATCH},
+        \code{FAKE\_ITC\_RISK} or \code{CIRCULAR\_TRADING} flag from the
+        cross-reference agent is promoted to a fraud signal.
+  \item \textbf{Related-party concentration} --- RPT above 20\% of revenue,
+        escalating to HIGH above 40\%.
+  \item \textbf{Auditor qualified} (HIGH) and \textbf{auditor resigned}
+        (CRITICAL).
+  \item \textbf{Promoter pledge} mentioned in research (MEDIUM).
+  \item \textbf{Going concern} doubt (CRITICAL).
+\end{itemize}
+
+\code{compute\_fraud\_risk\_level()} rolls them up: any CRITICAL gives
+CRITICAL, any HIGH gives HIGH, three or more signals of any severity also gives
+HIGH, one or two gives MEDIUM.
+
+\section{Credit limit optimiser}
+
+A second, independent view of how much to lend --- deliberately not the same
+formula as \code{\_calibrated\_loan\_amount()}, so the two can be compared.
+
+\begin{lstlisting}[style=py]
+dsc       = max((ebitda - finance_cost) * 3, 0)   # 3 years of free cash flow
+nw_limit  = nw  * 0.05                            # 5% of net worth
+rev_limit = rev * 0.015                           # 1.5% of revenue
+raw_capacity = min([c for c in [dsc, nw_limit, rev_limit] if c > 0] or [50])
+
+sector_adj = 0.85 if sector.lower() in {"real estate", "infrastructure",
+                                        "nbfc / financial services", "textile"} else 1.0
+
+score_mult = 1.0 if final_score >= 75 else \
+             0.80 if final_score >= 60 else \
+             0.60 if final_score >= 50 else 0.0
+
+approved = min(round(raw_capacity * sector_adj * score_mult, 0), 2000)
+\end{lstlisting}
+
+Every intermediate line is pushed onto a \code{breakdown} list as human-readable
+text, which the Financials tab prints verbatim. A borrower scoring below 50
+gets a multiplier of zero --- the optimiser refuses rather than shrinking the
+number.
+
+\section{Divergence analysis}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Gap} & \textbf{Severity} & \textbf{Action recorded} \\
+\midrule
+$\leq$ 10 pts & NONE & no additional review needed \\
+11--20 pts & MODERATE & document rationale in the credit file \\
+$>$ 20 pts & HIGH & human credit review before final decision \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+When the two models disagree on the \emph{decision}, not just the score, the
+function tries to explain why in credit language:
+
+\begin{lstlisting}[style=py]
+if ml_score > rule_score:
+    factors.append("ML model sees stronger financial indicators than "
+                   "rule-based assessment")
+    if icr and icr > 5:
+        factors.append(f"Strong interest coverage ({icr:.1f}x) boosting ML confidence")
+    if lit.get("litigation_risk") in ("Medium", "High"):
+        factors.append("Research signals detected litigation risks pulling down "
+                       "rule-based score")
+else:
+    factors.append("Rule-based assessment more optimistic than ML model")
+    if de and de > 2:
+        factors.append(f"High leverage ({de:.1f}x D/E) heavily penalized by "
+                       f"ML coefficients")
+\end{lstlisting}
+
+% ==================================================================
+\chapter{The ML Credit Model}
+% ==================================================================
+
+\section{Why logistic regression}
+
+\file{core/ml\_credit\_model.py} opens with a 45-line docstring defending the
+choice, and the argument holds up: every feature has a named coefficient, every
+prediction decomposes into additive contributions, and inference takes
+microseconds with no dependency beyond \code{math}. The brief asked the model
+to explain \emph{why} it recommended a rejection. A logistic regression can;
+a gradient-boosted ensemble would need SHAP values and a much longer
+conversation.
+
+The stated calibration: 500 synthetic company profiles spanning AAA to D built
+from RBI IRAC NPA thresholds and public CRISIL/ICRA rating migration matrices
+(2023), fitted with L2 regularisation, thresholds aligned to CRISIL cumulative
+default rates, then coefficients nudged $\pm$15\% toward NBFC risk appetite ---
+more weight on DSCR and promoter quality than a bank model would use.
+
+The docstring is equally clear about limits: synthetic training data, no
+time-series features, binary sector flags that throw away granularity, and a
+55/45 blend weight that was chosen rather than optimised. That candour is worth
+preserving if anyone extends this.
+
+\section{The corporate coefficients}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrp{7.8cm}@{}}
+\toprule
+\textbf{Feature} & \textbf{Coef.} & \textbf{Normalisation} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Continuous financial ratios}} \\
+\code{dscr\_approximate} & $+0.31$ & $\min(\text{dscr},4)/4$ --- strongest positive \\
+\code{interest\_coverage\_ratio} & $+0.28$ & $\min(\text{icr},15)/15$ \\
+\code{current\_ratio} & $+0.18$ & $\min(\text{cr},4)/4$ \\
+\code{ebitda\_margin\_percent} & $+0.12$ & clipped 0--40, divided by 40 \\
+\code{return\_on\_equity\_percent} & $+0.09$ & clipped 0--50, divided by 50 \\
+\code{net\_debt\_equity\_ratio} & $-0.22$ & clipped 0--5, divided by 5 \\
+\code{debt\_equity\_ratio} & $-0.45$ & $\min(\text{de},5)/5$ --- strongest ratio penalty \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Research-derived binaries}} \\
+\code{promoter\_clean} & $+0.95$ & no wilful default, no criminal cases, risk Low/Medium \\
+\code{has\_external\_rating} & $+0.55$ & any non-empty rating string \\
+\code{no\_litigation\_risk} & $+0.42$ & litigation risk exactly ``Low'' \\
+\code{no\_regulatory\_action} & $+0.38$ & no SEBI, RBI or MCA action \\
+\code{sector\_strong} & $+0.30$ & sector health ``Strong'' \\
+\code{sector\_stable} & $+0.15$ & sector health ``Stable'' \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Field-note binaries}} \\
+\code{revenue\_inflation\_flag} & $-1.20$ & ``inflated'', ``mismatch'', ``discrepancy'', ``circular'' \\
+\code{management\_evasive} & $-0.88$ & ``evasive'', ``uncooperative'', ``refused'', ``avoided'' \\
+\code{factory\_concern} & $-0.65$ & ``idle'', ``shutdown'', ``40\%'', ``capacity underutil'' \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Scale}} \\
+\code{large\_listed\_company} & $+0.40$ & revenue above \rupee{}10{,}000~Cr \\
+\code{revenue\_growth\_positive} & $+0.18$ & growth $>$ 0 \\
+\code{\_intercept} & $-0.50$ & base log-odds for a neutral company \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The three field-note coefficients are the largest in the model, which is a
+deliberate statement: what a credit officer saw on site outweighs any ratio.
+A single note about revenue inflation shifts the log-odds by $-1.20$, roughly
+undoing a perfect balance sheet.
+
+A parallel \code{BANKING\_COEFFICIENTS} table swaps the ratio block for NIM
+($+0.30$), gross NPA ($-0.42$), CRAR ($+0.24$), provision coverage ($+0.18$),
+cost-to-income ($-0.22$) and ROA ($+0.26$), and is selected automatically when
+\code{financials["\_entity\_type"]} is bank, NBFC or insurance.
+
+\section{From features to a decision}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=7mm]
+\node[boxn,minimum width=30mm] (f) {feature vector\\\scriptsize normalised 0--1};
+\node[box,minimum width=34mm,right=of f] (lo) {$z=\beta_0+\sum \beta_i x_i$\\\scriptsize log-odds};
+\node[box,minimum width=30mm,right=of lo] (sg) {$p=\dfrac{1}{1+e^{-z}}$};
+\node[boxgr,minimum width=30mm,right=of sg] (d) {rating\\+ decision};
+\draw[fl](f)--(lo);\draw[fl](lo)--(sg);\draw[fl](sg)--(d);
+\end{tikzpicture}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=11.5cm, height=6.2cm,
+  xlabel={log-odds $z$}, ylabel={$P(\text{lend})$},
+  xmin=-4, xmax=4, ymin=0, ymax=1.02,
+  grid=both, grid style={line width=.2pt,draw=gray!22},
+  every axis label/.style={font=\small},
+  tick label style={font=\scriptsize},
+  legend style={font=\scriptsize,at={(0.02,0.98)},anchor=north west,draw=none,fill=none},
+]
+\addplot[vblue,very thick,domain=-4:4,samples=200] {1/(1+exp(-x))};
+\addplot[vgreen,dashed,thick,domain=-4:4] {0.72};
+\addplot[vorange,dashed,thick,domain=-4:4] {0.40};
+\node[font=\scriptsize,text=vgreen,anchor=west] at (axis cs:-3.9,0.78) {APPROVE $\geq 0.72$};
+\node[font=\scriptsize,text=vorange,anchor=west] at (axis cs:-3.9,0.46) {CONDITIONAL $\geq 0.40$};
+\node[font=\scriptsize,text=vred,anchor=west] at (axis cs:-3.9,0.12) {REJECT below 0.40};
+\addplot[vred,only marks,mark=*,mark size=2.2pt] coordinates {(1.7209,0.8482)};
+\node[font=\scriptsize,text=vred,anchor=east] at (axis cs:1.55,0.93)
+  {worked example: $z=1.72,\ p=0.848$};
+\end{axis}
+\end{tikzpicture}
+\caption{The sigmoid, the two decision thresholds, and the worked example from
+Section~\ref{sec:ml-worked}.}
+\end{figure}
+
+Probability maps to a rating band on the way past:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+$P(\text{lend}) \geq$ & 0.92 & 0.82 & 0.70 & 0.57 & 0.43 & 0.28 & 0.12 & 0.00 \\
+Rating & AAA & AA & A & BBB & BB & B & CCC & D \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{A worked example}
+\label{sec:ml-worked}
+
+Running the model on \file{demo\_data/scenarios/approve\_case.json} --- Aarohan
+Components, \rupee{}820~Cr revenue, ICR 4.9$\times$, D/E 0.46$\times$, rated
+``A (Stable)'' --- produces this decomposition:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Feature} & \textbf{Raw} & \textbf{Normalised} & \textbf{Contribution} \\
+\midrule
+\code{\_intercept} & --- & --- & $-0.5000$ \\
+\code{promoter\_clean} & true & 1.000 & $+0.9500$ \\
+\code{has\_external\_rating} & ``A (Stable)'' & 1.000 & $+0.5500$ \\
+\code{no\_regulatory\_action} & true & 1.000 & $+0.3800$ \\
+\code{dscr\_approximate} & 2.15$\times$ & 0.538 & $+0.1666$ \\
+\code{interest\_coverage\_ratio} & 4.9$\times$ & 0.327 & $+0.0915$ \\
+\code{current\_ratio} & 1.58$\times$ & 0.395 & $+0.0711$ \\
+\code{ebitda\_margin\_percent} & 17.7\% & 0.443 & $+0.0531$ \\
+\code{debt\_equity\_ratio} & 0.46$\times$ & 0.092 & $-0.0414$ \\
+\midrule
+\multicolumn{3}{@{}r}{\textbf{log-odds $z$}} & $\mathbf{+1.7209}$ \\
+\multicolumn{3}{@{}r}{$P(\text{lend}) = \sigma(1.7209)$} & $\mathbf{0.8482}$ \\
+\multicolumn{3}{@{}r}{ML score / rating / decision} & \textbf{84.8 · AA · APPROVE} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two absences are as informative as the contributions. \code{no\_litigation\_risk}
+and \code{sector\_strong} both evaluate to zero because this fixture has no
+research block --- the model is not being told the sector is fine, it simply
+has no information, and it prices that as neutral rather than good.
+
+Reproduce it with:
+
+\begin{lstlisting}[style=sh]
+python -c "import json; from core.ml_credit_model import MLCreditModel; \
+case=json.load(open('demo_data/scenarios/approve_case.json')); \
+print(MLCreditModel().predict(case['financials'], {}, '')['ml_score'])"
+\end{lstlisting}
+
+\section{The explainability payload}
+
+Every prediction returns the top five positive and top five negative
+contributions, each with a plain-English interpretation drawn from a lookup
+table:
+
+\begin{lstlisting}[style=py]
+"top_negative_drivers": [
+  {"feature": "revenue_inflation_flag", "contribution": -1.20,
+   "interpretation": "Revenue mismatch detected — fraud risk"},
+  {"feature": "debt_equity_ratio", "contribution": -0.41,
+   "interpretation": "High leverage — elevated financial risk"},
+]
+\end{lstlisting}
+
+That list is what a credit officer reads when the answer is no.
+
+% ==================================================================
+\chapter{Stress Testing}
+% ==================================================================
+
+\file{core/stress\_testing.py} runs four deterministic scenarios plus a Monte
+Carlo simulation. Severities are named --- \code{mild}, \code{moderate},
+\code{severe}, \code{extreme} --- and each scenario reads its shock size from a
+parameter table:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Parameter} & \textbf{Mild} & \textbf{Moderate} & \textbf{Severe} & \textbf{Extreme} \\
+\midrule
+Rate hike (percentage points) & 0.5 & 1.0 & 1.5 & 2.5 \\
+Revenue drop (\%) & 10 & 20 & 30 & 50 \\
+Liquidity multiplier on current assets & 0.8 & 0.6 & 0.4 & 0.2 \\
+Margin compression (\% of revenue) & 2 & 5 & 8 & 15 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{The four scenarios}
+
+\textbf{Rate hike.} Recomputes interest cost at the higher rate and reports the
+new interest coverage ratio.
+
+\begin{lstlisting}[style=py]
+current_interest_cost = total_debt * (current_rate / 100)
+new_interest_cost     = total_debt * ((current_rate + rate_increase) / 100)
+new_icr = ebitda / new_interest_cost if new_interest_cost > 0 else float("inf")
+\end{lstlisting}
+
+\textbf{Revenue drop.} Applies the decline, holds the EBITDA margin constant,
+and recomputes ICR against unchanged interest cost --- the standard operating
+leverage question.
+
+\textbf{Liquidity stress.} Haircuts current assets by the multiplier and
+recomputes the current ratio. Current assets are estimated as 30\% of total
+assets, and current liabilities as $0.2 \times \text{assets} \div \text{current
+ratio}$, because the extractor rarely gets those line items directly.
+
+\textbf{DSCR stress.} Compresses EBITDA by a percentage of revenue while debt
+service stays fixed. Debt service is modelled as annual interest plus a
+straight-line 10\% principal repayment.
+
+\section{Monte Carlo}
+
+Three metrics --- EBITDA, ICR and revenue --- are simulated 1{,}000 times with
+Gaussian shocks (15\%, 20\% and 10\% volatility respectively), floored at zero.
+The result reports mean, median, standard deviation, the 5th/25th/75th/95th
+percentiles, worst and best case, and two probabilities:
+
+\begin{lstlisting}[style=py]
+if metric_name == "Interest Coverage Ratio":
+    prob_default = sum(1 for x in results if x < 1.00) / n
+    prob_breach  = sum(1 for x in results if x < 1.25) / n
+else:
+    prob_default = sum(1 for x in results if x < base_value * 0.50) / n
+    prob_breach  = sum(1 for x in results if x < base_value * 0.75) / n
+\end{lstlisting}
+
+For ICR those thresholds are meaningful: below 1.0$\times$ the borrower cannot
+cover interest from operating profit, and 1.25$\times$ is a common covenant floor.
+
+\begin{gotcha}[title=The overall stress score is a constant]
+\begin{lstlisting}[style=py]
+weights        = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}
+total_weight   = sum(weights.get(s.risk_level, 1) for s in scenarios)
+weighted_score = sum(weights.get(s.risk_level, 1) for s in scenarios)   # identical
+stress_score   = weighted_score / (total_weight * 3) * 100
+\end{lstlisting}
+Both sums compute the same value, so the expression always reduces to
+$100/3 = 33.3$, which maps to a MEDIUM rating no matter what the scenarios
+found. Compounding it, \code{run\_all\_stress\_tests()} calls each scenario with
+the default \code{moderate} severity, and the \code{risk\_level} inside each
+scenario is only ever HIGH or MEDIUM for \code{extreme} and \code{severe} ---
+so every scenario reports LOW as well. Two fixes are needed: derive
+\code{risk\_level} from the stressed ratio rather than the severity label, and
+make the numerator a severity-weighted sum against a fixed maximum.
+\end{gotcha}
+
+% ==================================================================
+\chapter{Trend Analysis}
+% ==================================================================
+
+\file{core/trend\_analysis.py} computes CAGR, year-over-year growth and a
+momentum score across up to five years, over ten standard metrics.
+
+\section{CAGR}
+
+\[
+\text{CAGR} = \left(\frac{V_{\text{end}}}{V_{\text{start}}}\right)^{1/n} - 1
+\]
+
+\begin{lstlisting}[style=py]
+n_years = int(end_data.year) - int(start_data.year)
+cagr = ((end_value / start_value) ** (1 / n_years) - 1) * 100
+
+assessment = "Strong growth"       if cagr >  15 else \
+             "Moderate growth"     if cagr >   5 else \
+             "Mild growth"         if cagr >   0 else \
+             "Mild decline"        if cagr >  -5 else "Significant decline"
+\end{lstlisting}
+
+\section{Momentum}
+
+Momentum accumulates the percentage size of every improvement and subtracts
+every decline, normalised by the number of periods:
+
+\begin{lstlisting}[style=py]
+for i in range(1, len(values)):
+    diff = values[i] - values[i-1]
+    pct_change = abs(diff / values[i-1]) * 100 if values[i-1] else 0
+    if diff > 0: improvements += pct_change
+    else:        declines     += pct_change
+
+momentum_score = (improvements - declines) / (total_periods * 10)
+momentum_score = max(-100, min(100, momentum_score))
+\end{lstlisting}
+
+Bands: above $+20$ strong positive, above $+5$ moderate positive, $\pm5$
+neutral, below $-5$ moderate negative, below $-20$ strong negative. Volatility
+is reported alongside as average absolute change over average value, and
+anything above 50\% raises an ``inconsistent performance'' risk signal.
+
+The overall trend is the mean momentum across all metrics: above $+15$
+improving, above $-15$ stable, otherwise deteriorating. That verdict feeds back
+into the scoring agent's penalty engine --- a deteriorating trend is worth 12
+base points and a momentum score below $-30$ is worth 18.
+
+\section{Insight generation}
+
+Rather than dumping numbers, the analyser turns specific patterns into
+sentences a memo can use:
+
+\begin{lstlisting}[style=py]
+if "revenue" in cagr.metric_name and cagr.cagr_percent > 20:
+    key_insights.append(f"Revenue CAGR of {cagr.cagr_percent}% over "
+                        f"{cagr.start_year}-{cagr.end_year} indicates strong "
+                        f"topline growth")
+elif "revenue" in cagr.metric_name and cagr.cagr_percent < 0:
+    risk_signals.append(f"Revenue declining at {cagr.cagr_percent}% CAGR - "
+                        f"business contraction risk")
+if "debt_equity_ratio" in cagr.metric_name and cagr.cagr_percent > 20:
+    risk_signals.append(f"Leverage increasing at {cagr.cagr_percent}% CAGR - "
+                        f"rising debt burden")
+\end{lstlisting}
+
+\begin{warnbox}[title=Nothing populates the input]
+\code{extract\_multi\_year\_data()} expects keys like \code{yearly\_revenue}
+and \code{yearly\_ebitda} on the extracted financials. The ingestor's prompt
+never asks for them, so in practice this module runs on empty input from the
+app. Wiring it up means adding a multi-year block to the extraction schema ---
+annual reports print two or three years side by side, so the data is usually
+sitting on the same pages the ingestor already selected.
+\end{warnbox}
+
+% ==================================================================
+\chapter{Live Data Integration}
+% ==================================================================
+
+\file{core/realtime\_integration.py} defines async clients for five Indian data
+sources, each with a typed dataclass and a mock twin. The module is written as
+if the APIs were available and switches to fixtures via one flag:
+
+\begin{lstlisting}[style=py]
+MOCK_MODE = os.getenv("REALTIME_MOCK_MODE", "true").lower() == "true"
+
+async def get_cibil_data(self, cin: str) -> CIBILData:
+    if self.MOCK_MODE:
+        return self._mock_cibil_data(cin)
+    if (cached := self._get_cached(f"cibil_{cin}")):
+        return cached
+    try:
+        headers  = {"Authorization": f"Bearer {os.getenv('CIBIL_API_KEY','')}"}
+        response = await self.session.post("https://api.cibil.com/commercial/report",
+                                           json={"cin": cin, "report_type": "full"},
+                                           headers=headers)
+        result = self._parse_cibil_response(response.json())
+        self._set_cache(f"cibil_{cin}", result)
+        return result
+    except Exception as e:
+        print(f"[RealtimeData] CIBIL API error: {e}")
+        return self._mock_cibil_data(cin)
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{5.2cm}p{5.6cm}@{}}
+\toprule
+\textbf{Source} & \textbf{Dataclass} & \textbf{Key fields for credit} \\
+\midrule
+MCA & \code{MCAData} & status ACTIVE, paid-up capital, charges count, AGM date \\
+GST portal & \code{GSTData} & filing status, ITC availed/utilised, compliance score \\
+CIBIL commercial & \code{CIBILData} & bureau score, DPD 90+, suit filed, wilful defaulter flag \\
+RBI & \code{RBIRates} & repo, CRR, SLR, inflation, GDP growth, PMI \\
+NCLT & \code{NCLTData} & insolvency and liquidation case counts, moratorium status \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Composite risk from live sources}
+
+\code{get\_full\_profile()} fans out to all five and computes a starting score
+of 50 with deductions:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Condition} & \textbf{Deduction} \\
+\midrule
+Wilful defaulter flag on CIBIL & $-30$ \\
+Active insolvency at NCLT & $-25$ \\
+Company not ACTIVE at MCA & $-20$ \\
+Suit filed & $-15$ \\
+DPD 90+ accounts & $-10$ \\
+GST compliance score below 70 & $-10$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Below 60 the profile is marked \code{requires\_manual\_review}. Levels: 70 and
+above LOW, 40 and above MEDIUM, otherwise HIGH.
+
+\section{The enricher}
+
+\code{LiveDataEnricher.enrich\_financials()} compares extracted data against the
+live profile and produces four lists: \code{verified\_fields},
+\code{mismatched\_fields} (with variance percentages),
+\code{live\_overrides} and \code{warnings}. A CIBIL wilful-defaulter flag
+becomes a live override that would set the same field the scoring agent's hard
+stop reads.
+
+\begin{lstlisting}[style=py]
+if cibil.get("wilful_defaulter_flag"):
+    enrichment_report["live_overrides"]["wilful_defaulter"] = True
+    enrichment_report["warnings"].append("Wilful Defaulter confirmed via CIBIL")
+\end{lstlisting}
+
+The overrides are computed and displayed but never merged back into
+\code{st.session\_state.financials}, so they inform the analyst rather than the
+score. Closing that loop is a small change with real consequences --- it is the
+difference between a verification panel and a verification gate.
+
+% ==================================================================
+\chapter{The Databricks Layer}
+% ==================================================================
+
+\file{core/databricks\_layer.py} implements a medallion lakehouse on local JSON
+files. The point is not the storage --- it is that the schemas, the table
+names, the quality expectations and the audit trail are all written the way
+they would be in Unity Catalog, so a production port is a substitution rather
+than a rewrite.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=14mm]
+\node[boxn,minimum width=36mm,minimum height=16mm,align=center] (b)
+  {\textbf{BRONZE}\\\scriptsize raw extractions\\\scriptsize\code{intellicredit.bronze.*}\\\scriptsize + data\_quality\_score};
+\node[box,minimum width=36mm,minimum height=16mm,right=of b,align=center] (s)
+  {\textbf{SILVER}\\\scriptsize validated\\\scriptsize\code{intellicredit.silver.*}\\\scriptsize + quality\_checks};
+\node[boxgr,minimum width=36mm,minimum height=16mm,right=of s,align=center] (g)
+  {\textbf{GOLD}\\\scriptsize serving layer\\\scriptsize\code{intellicredit.gold.ml\_scores}\\\scriptsize final decisions};
+\draw[fl](b)--node[lbl,above]{\code{promote\_to\_silver()}}(s);
+\draw[fl](s)--node[lbl,above]{\code{write\_gold\_scores()}}(g);
+\node[boxr,minimum width=36mm,below=10mm of s] (a) {\textbf{AUDIT LOG}\\\scriptsize JSONL, one line per operation};
+\draw[fld](b.south)--(a.west); \draw[fld](s)--(a); \draw[fld](g.south)--(a.east);
+\end{tikzpicture}
+\caption{Medallion layers as implemented, with the local paths mirroring the
+Delta table names.}
+\end{figure}
+
+\section{Schemas as they would be declared}
+
+Five tables are defined with Unity Catalog type strings:
+
+\begin{lstlisting}[style=py]
+SCHEMAS = {
+  "annual_report": {
+    "table_name":  "intellicredit.bronze.annual_reports",
+    "description": "Raw annual report extractions — Bronze layer",
+    "fields": {
+      "record_id":               "STRING NOT NULL",
+      "company_name":            "STRING",
+      "revenue_crores":          "DOUBLE",
+      "debt_equity_ratio":       "DOUBLE",
+      "audit_qualified":         "BOOLEAN",
+      "extraction_timestamp":    "TIMESTAMP",
+      "data_quality_score":      "DOUBLE",
+      ...
+    }},
+  "gst_filing":   {"table_name": "intellicredit.bronze.gst_filings",   ...},
+  "bank_statement":{"table_name": "intellicredit.bronze.bank_statements",...},
+  "cibil_report": {"table_name": "intellicredit.bronze.cibil_reports", ...},
+  "ml_scoring":   {"table_name": "intellicredit.gold.ml_scores",       ...},
+}
+\end{lstlisting}
+
+\section{Quality expectations}
+
+\code{\_run\_quality\_checks()} is written in the shape of Delta Live Tables
+expectations --- each check carries the rule as a string next to the result, so
+a failing record explains itself:
+
+\begin{lstlisting}[style=py]
+checks.append({"name": "revenue_positive",
+               "rule": "revenue_crores > 0",
+               "passed": rev is not None and float(rev or 0) > 0,
+               "value": rev})
+checks.append({"name": "de_ratio_reasonable",
+               "rule": "debt_equity_ratio BETWEEN 0 AND 20",
+               "passed": de is None or (0 <= float(de or 0) <= 20),
+               "value": de})
+checks.append({"name": "no_wilful_default",
+               "rule": "wilful_default NOT IN red_flags",
+               "passed": "wilful default" not in json.dumps(rf).lower(),
+               "value": rf})
+\end{lstlisting}
+
+Separately, \code{\_compute\_data\_quality()} scores completeness as the
+fraction of nine key financial fields that came back non-null --- a single
+number between 0 and 1 that says how much of the balance sheet the extractor
+actually found.
+
+\section{Cross-reference as a join}
+
+\code{cross\_reference\_documents()} does the same revenue and cash-flow
+comparisons as the cross-reference agent, but reads them out of the lakehouse
+and records the equivalent SQL alongside each flag:
+
+\begin{lstlisting}[style=py]
+"databricks_query": "SELECT ar.revenue, gst.gst_turnover, bank.total_credits "
+                    "FROM intellicredit.bronze.* WHERE company_name = '{}'",
+"databricks_rule":  "ABS(ar.revenue - gst.gst_turnover) / ar.revenue > 0.25",
+\end{lstlisting}
+
+\section{The audit trail}
+
+Every write appends a line to
+\file{databricks\_lakehouse/audit\_log/audit\_\{session\}.jsonl}:
+
+\begin{lstlisting}[style=js]
+{"timestamp": "2026-03-22T16:58:49", "session_id": "9b020103",
+ "operation": "WRITE_GOLD", "doc_type": "ml_scoring",
+ "record_id": "d71dab23e210", "company": "UGRO", "notes": ""}
+\end{lstlisting}
+
+The repository ships 18 bronze extractions, 18 gold score records and 18 audit
+logs from past runs --- effectively a small regression corpus, and a useful
+sanity check that the schemas round-trip.
+
+\begin{warnbox}[title=Imported but never instantiated]
+\file{app.py} imports \code{DatabricksDataLayer} solely to set the
+\code{ML\_AVAILABLE} flag and never constructs it, so nothing is written to the
+lakehouse during a UI run. The committed data came from an earlier wiring. Two
+calls --- \code{write\_bronze()} after ingestion and \code{write\_gold\_scores()}
+after scoring --- would restore it.
+\end{warnbox}
+
+% ==================================================================
+\chapter{The Other VectorLess Path}
+\label{sec:vectorless-alt}
+% ==================================================================
+
+\file{core/pdf\_parser.py} and \file{core/financial\_extractor.py} implement a
+more sophisticated version of the page-selection idea than the one the ingestor
+actually uses. Neither is imported by any live code path; \code{PageIndexParser}
+appears only in \code{FinancialExtractor}, which appears nowhere. They are
+worth documenting because they are better than what replaced them.
+
+\section{Two-pass parsing}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=8mm]
+\node[boxn,minimum width=48mm] (p1) {\textbf{Pass 1 --- PyMuPDF}\\\scriptsize every page, text only, $\sim$5 s\\\scriptsize detect section, flag financial pages};
+\node[box,minimum width=48mm,below=of p1] (sr) {\textbf{Section ranges}\\\scriptsize Balance Sheet: pp.\ 212--228, \dots};
+\node[box,minimum width=48mm,below=of sr] (tg) {\textbf{Target selection}\\\scriptsize first 10 + priority sections + budget fill\\\scriptsize cap 70 pages, 12 per section};
+\node[boxgr,minimum width=48mm,below=of tg] (p2) {\textbf{Pass 2 --- pdfplumber}\\\scriptsize tables + text on targets only\\\scriptsize OCR fallback under 50 chars};
+\draw[fl](p1)--(sr);\draw[fl](sr)--(tg);\draw[fl](tg)--(p2);
+\node[lbl,right=4mm of p1,text width=34mm] {fast scan, no table parsing};
+\node[lbl,right=4mm of p2,text width=34mm] {slow, accurate, page-traceable};
+\end{tikzpicture}
+\caption{The two-pass design: cheap breadth first, expensive depth second.}
+\end{figure}
+
+Section detection is marker-based:
+
+\begin{lstlisting}[style=py]
+section_markers = {
+    "Balance Sheet":     ["BALANCE SHEET", "ASSETS AND LIABILITIES"],
+    "P&L Statement":     ["PROFIT AND LOSS", "STATEMENT OF PROFIT", "INCOME STATEMENT"],
+    "Cash Flow":         ["CASH FLOW"],
+    "Directors Report":  ["DIRECTORS' REPORT", "BOARD'S REPORT", "MANAGEMENT DISCUSSION"],
+    "Auditors Report":   ["AUDITOR", "INDEPENDENT AUDITOR"],
+    "Notes to Accounts": ["NOTES TO", "SIGNIFICANT ACCOUNTING", "NOTES FORMING PART"],
+    "GST Details":       ["GST", "GSTR", "INDIRECT TAX"],
+    "Shareholding":      ["SHAREHOLDING PATTERN", "SHARE CAPITAL"],
+}
+\end{lstlisting}
+
+and priority order decides what gets the pdfplumber budget: Balance Sheet, P\&L,
+Notes, Cash Flow, Auditors Report, Directors Report, GST, Shareholding.
+
+\section{OCR fallback}
+
+The feature the live path lost. Scanned Indian PDFs --- and the brief
+specifically calls out ``messy, scanned Indian-context PDFs'' --- return almost
+no text from a normal extract. This parser detects that and rasterises:
+
+\begin{lstlisting}[style=py]
+OCR_TEXT_THRESHOLD = 50      # fewer characters than this triggers OCR
+
+if len(text.strip()) < OCR_TEXT_THRESHOLD and OCR_AVAILABLE:
+    ocr_text = self._ocr_page(page_num - 1)
+    if len(ocr_text.strip()) > len(text.strip()):
+        text = ocr_text; ocr_used = True; ocr_pages_used += 1
+
+def _ocr_page(self, page_num_0based):
+    doc  = fitz.open(self.pdf_path)
+    pix  = doc[page_num_0based].get_pixmap(dpi=300)
+    img  = Image.open(io.BytesIO(pix.tobytes("png")))
+    doc.close()
+    return pytesseract.image_to_string(img, lang="eng") or ""
+\end{lstlisting}
+
+Each page records \code{ocr\_used}, so the extractor can report how many pages
+needed OCR.
+
+\section{Source-tagged extraction}
+
+\file{core/financial\_extractor.py} feeds Gemini text that is labelled with its
+origin, so answers stay traceable to a page:
+
+\begin{lstlisting}[style=py]
+selected_text.append(f"[SOURCE: Page {pnum} | Section: {p['section']}]\n{p['text']}")
+\end{lstlisting}
+
+Its prompt is also the most carefully written in the repository. It handles
+Indian unit scaling explicitly:
+
+\begin{lstlisting}
+- All figures in INR Crores unless stated otherwise.
+- CRITICAL: Pay attention to footnotes about currency scales
+  (e.g. 'Figures in Millions' or 'Rs. in Lakhs').
+- If the table uses Millions, divide by 10 to get Crores.
+- If the table uses Lakhs, divide by 100 to get Crores.
+- Net Worth   = Equity Share Capital + Reserves & Surplus
+- Total Debt  = Long-term + Short-term Borrowings + Current maturities
+- EBITDA      = PAT + Tax + Depreciation + Interest/Finance costs
+\end{lstlisting}
+
+and, more importantly, it tells the model what is \emph{not} a red flag:
+
+\begin{lstlisting}
+DO NOT flag these as red flags (they are normal disclosures):
+- Related Party Transactions (mandatory under Companies Act 2013 / Ind AS 24)
+- Contingent liabilities (standard disclosure)
+- Pending tax disputes (routine)
+- NCLT approval for restructuring/demerger (positive event)
+- SEBI settlement by subsidiary for minor amounts (not direct company issue)
+\end{lstlisting}
+
+\begin{notebox}[title=Worth merging back]
+The unit-scaling rules, the ``not a red flag'' list, the OCR fallback and the
+page-level source tags are all things the live ingestor lacks. Porting them
+into \file{agents/ingestor\_agent.py} would be the highest-value change to
+extraction accuracy available in this codebase, and none of it requires new
+dependencies.
+\end{notebox}
+
+% ==================================================================
+\chapter{Indian Context Configuration}
+% ==================================================================
+
+\file{utils/indian\_context.py} is the file that makes the rest of the system
+sector-aware. Change the entity type and the KPIs, gauges, scoring anchors,
+rate table, exposure limits and CAM table rows all change with it.
+
+\section{Entity detection}
+\label{sec:entity-detect}
+
+\begin{lstlisting}[style=py]
+def detect_entity_type(company_name="", cin="", sector_input="") -> str:
+    if sector_input in _SECTOR_OVERRIDES:        # 1. explicit user choice wins
+        return _SECTOR_OVERRIDES[sector_input]
+
+    name_lower = company_name.lower().strip()
+    for kw in _BANK_KEYWORDS:      # 2. "bank" checked first
+        if kw in name_lower: return "bank"
+    for kw in _INSURANCE_KEYWORDS:
+        if kw in name_lower: return "insurance"
+    for kw in _NBFC_KEYWORDS:
+        if kw in name_lower: return "nbfc"
+
+    if cin:                                       # 3. NIC code in the CIN
+        if _CIN_INSURANCE_PATTERN.match(cin): return "insurance"   # ^[LU]66..
+        if _CIN_FINANCIAL_PATTERN.match(cin): return "nbfc"        # ^[LU]65..
+
+    return "corporate"                            # 4. default
+\end{lstlisting}
+
+The CIN check is a genuinely Indian trick: characters 2--6 of a Corporate
+Identity Number are the NIC-2008 industry code, 65 for financial services and
+66 for insurance. So \code{L65923MH2000PLC123456} identifies itself as an NBFC
+without anyone typing a sector.
+
+Order matters --- ``bank'' is tested before the NBFC keywords so that
+``Yes Bank'' does not match \code{finance limited} logic, and the sector
+dropdown overrides everything because a human who picked ``Insurance'' means it.
+
+\section{What each entity type changes}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{4.0cm}p{4.0cm}p{3.4cm}@{}}
+\toprule
+\textbf{Config} & \textbf{Bank} & \textbf{NBFC} & \textbf{Corporate} \\
+\midrule
+Revenue label & Total Income & Total Income & Revenue \\
+Headline KPIs & NIM, GNPA, NNPA, CRAR, PCR, cost-to-income, CASA, ROA, ROE & NIM, GNPA, NNPA, CRAR, D/E, ICR, ROA, ROE & ICR, D/E, current ratio, EBITDA margin, ROE, DSCR \\
+Metrics suppressed & EBITDA, ICR, current ratio, D/E, DSCR & EBITDA, current ratio, DSCR & none \\
+Exposure ratio & 10\% of net worth, 0.5\% of assets & 5\% of net worth, 0.5\% of assets & 5\% of net worth \\
+Hard cap & \rupee{}5{,}000~Cr & \rupee{}2{,}000~Cr & \rupee{}2{,}000~Cr \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Insurance is the fourth type: gross written premium instead of revenue,
+solvency ratio (IRDAI minimum 1.5$\times$), claims/combined/expense ratios, an
+investment yield, and a \rupee{}3{,}000~Cr cap.
+
+\section{Gauge thresholds}
+
+\code{get\_ratio\_gauges()} returns dashboard gauge configs with green and
+orange cut-offs and an \code{inverted} flag for metrics where lower is better:
+
+\begin{lstlisting}[style=py]
+{"name": "Gross NPA", "key": "gross_npa_percent", "lo": 0, "hi": 15,
+ "suffix": "%", "tip": "Asset quality — lower is better",
+ "green_min": 3.0, "orange_min": 6.0, "inverted": True},
+{"name": "Capital Adequacy (CRAR)", "key": "capital_adequacy_ratio_percent",
+ "lo": 0, "hi": 25, "suffix": "%", "tip": "RBI minimum: 9% for banks",
+ "green_min": 15.0, "orange_min": 11.5, "inverted": False},
+{"name": "Debt/Equity", "key": "debt_equity_ratio", "lo": 0, "hi": 10,
+ "suffix": "x", "tip": "RBI max: 7x for NBFCs",
+ "green_min": 4.0, "orange_min": 7.0, "inverted": True},
+\end{lstlisting}
+
+The tooltips carry the actual regulatory minima --- 9\% CRAR for banks, 15\%
+for NBFCs, 1.5$\times$ solvency for insurers, 7$\times$ leverage ceiling for
+NBFCs --- which is exactly the context a junior analyst needs on screen.
+
+\section{Health score weights}
+
+\code{get\_health\_score\_config()} defines a weighted composite per entity
+type. For a bank: NIM 20\%, asset quality 25\% (inverted), capital adequacy
+20\%, ROA 15\%, cost efficiency 10\% (inverted), provision coverage 10\%. For a
+corporate: interest coverage 25\%, leverage 20\% (inverted), liquidity 15\%,
+profitability 20\%, ROE 10\%, DSCR 10\%.

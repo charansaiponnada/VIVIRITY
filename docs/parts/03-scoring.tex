@@ -1,0 +1,664 @@
+% ==================================================================
+\chapter{The Scoring Agent}
+\label{ch:scoring}
+% ==================================================================
+
+\file{agents/scoring\_agent.py} is the largest and most opinionated file in the
+project. It turns extracted financials plus research intelligence into a
+number, a rating, a decision, an amount, a rate and a tenure --- and it is
+built so that a language model cannot move any of those six outputs on its own.
+
+\section{The shape of a scoring run}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=5.5mm]
+\node[boxn,minimum width=44mm] (anch) {\textbf{1. \code{\_compute\_ratio\_anchors()}}\\\scriptsize pure arithmetic $\rightarrow$ minimum scores};
+\node[box,minimum width=44mm,below=of anch] (fcs) {\textbf{2. \code{score\_five\_cs()}}\\\scriptsize Gemini scores 5 categories, floors clamp it};
+\node[boxn,minimum width=44mm,below=of fcs] (risk) {\textbf{3. \code{calculate\_risk\_score()}}\\\scriptsize weighted sum $-$ penalties};
+\node[boxr,minimum width=36mm,right=12mm of risk] (pen) {\code{\_calculate\_penalties()}\\\scriptsize 25+ signal rules, capped at 30};
+\node[boxn,minimum width=44mm,below=of risk] (blend) {\textbf{4. \code{\_blend\_scores()}}\\\scriptsize 55\% rules + 45\% ML};
+\node[boxn,minimum width=36mm,right=12mm of blend] (mlm) {\code{MLCreditModel}\\\scriptsize logistic regression};
+\node[boxgr,minimum width=44mm,below=of blend] (rec) {\textbf{5. \code{generate\_recommendation()}}\\\scriptsize hard stops, thresholds, sizing, tenure};
+\node[box,minimum width=44mm,below=of rec] (swot) {\textbf{6. \code{generate\_swot()}}\\\scriptsize Gemini writes S/W/O/T};
+
+\draw[fl](anch)--(fcs); \draw[fl](fcs)--(risk); \draw[fl](risk)--(blend);
+\draw[fl](blend)--(rec); \draw[fl](rec)--(swot);
+\draw[fl](pen)--(risk); \draw[fl](mlm)--(blend);
+
+\node[lbl,left=3mm of anch,align=right,text width=26mm] {deterministic};
+\node[lbl,left=3mm of fcs,align=right,text width=26mm] {LLM, clamped};
+\node[lbl,left=3mm of risk,align=right,text width=26mm] {deterministic};
+\node[lbl,left=3mm of blend,align=right,text width=26mm] {deterministic};
+\node[lbl,left=3mm of rec,align=right,text width=26mm] {deterministic};
+\node[lbl,left=3mm of swot,align=right,text width=26mm] {LLM, prose only};
+\end{tikzpicture}
+\caption{Six stages. Only two touch a language model, and neither can set the
+final number.}
+\end{figure}
+
+\section{Stage 1 --- ratio anchors}
+
+Before Gemini sees anything, the agent computes hard minimum scores from
+ratios. The idea is simple: a company with an interest coverage ratio of 12$\times$
+cannot plausibly be scored 40 on Capacity, regardless of how gloomy the news
+sounds.
+
+\subsection{Corporate thresholds}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\multicolumn{2}{@{}l}{\textbf{Capacity floor (from ICR)}} &
+\multicolumn{2}{l@{}}{\textbf{Capital floor (from D/E)}} \\
+\midrule
+ICR $\geq$ 10$\times$ & 85 & D/E = 0 & 90 (debt-free) \\
+ICR $\geq$ 7$\times$ & 80 & D/E $\leq$ 0.3$\times$ & 85 \\
+ICR $\geq$ 5$\times$ & 73 & D/E $\leq$ 0.75$\times$ & 75 \\
+ICR $\geq$ 3$\times$ & 63 & D/E $\leq$ 1.5$\times$ & 62 \\
+ICR $\geq$ 1.5$\times$ & 50 & D/E $\leq$ 3$\times$ & 48 \\
+ICR $<$ 1.5$\times$ & 28 & D/E $>$ 3$\times$ & 28 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+EBITDA margin can raise the Capacity floor further ($\geq$20\% margin $\rightarrow$
+80, $\geq$13\% $\rightarrow$ 70, $\geq$8\% $\rightarrow$ 58), and revenue above
+\rupee{}10{,}000~crore lifts the Capital floor to at least 55 with the reason
+``floor: large listed company''.
+
+Character and Collateral get their own logic:
+
+\begin{lstlisting}[style=py]
+promoter = self.research.get("promoter_background", {})
+if promoter.get("wilful_defaulter"):
+    character_floor, character_reason = 10, "HARD STOP: Wilful defaulter"
+elif promoter.get("criminal_cases"):
+    character_floor, character_reason = 20, "Criminal cases against promoter"
+elif promoter.get("risk_level") == "Low" and promoter.get("reputation") == "Good":
+    character_floor, character_reason = 72, "Clean promoter, good reputation"
+else:
+    character_floor, character_reason = 50, "Standard assessment"
+
+# Collateral inferred from scale, because asset detail is rarely extractable
+collateral_floor = 70 if rev > 100000 else 62 if rev > 50000 else \
+                   52 if rev > 10000  else 43 if rev > 1000  else 38
+\end{lstlisting}
+
+Note that a ``floor'' of 10 for a wilful defaulter is a floor in name only ---
+it is low enough to be irrelevant, and the real consequence arrives later as a
+hard-stop rejection.
+
+\subsection{Banks, NBFCs and insurers get a different rulebook}
+
+For financial entities the anchors come from
+\code{get\_scoring\_anchors\_config()} in \file{utils/indian\_context.py},
+which returns threshold tables keyed on the right metric for the sector.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Entity} & \textbf{Capacity metric} & \textbf{Capital metric} & \textbf{Asset-quality adjustment} \\
+\midrule
+Bank & Net interest margin & CRAR (RBI min 9\%) & GNPA, $+10$ to $-25$ points \\
+NBFC & Net interest margin & CRAR (RBI min 15\%) & GNPA, $+10$ to $-25$ points \\
+Insurance & Solvency ratio (IRDAI min 1.5$\times$) & Combined ratio (inverted) & none \\
+Corporate & ICR / EBITDA margin & Debt/equity & none \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The insurance branch is inverted on purpose --- a combined ratio below 100\%
+means the insurer makes money on underwriting, so \emph{lower} is better:
+
+\begin{lstlisting}[style=py]
+if self.entity_type == "insurance":
+    if capital_val < 95:    capital_floor = 85   # highly profitable
+    elif capital_val < 100: capital_floor = 72   # profitable
+    elif capital_val < 110: capital_floor = 55   # marginal
+    else:                   capital_floor = 30   # loss-making
+\end{lstlisting}
+
+An investment-grade external rating adds one more anchor: AAA/AA+/AA sets an
+overall floor of 82, A+/A sets 72.
+
+\section{Stage 2 --- the Five Cs prompt}
+
+The prompt hands Gemini the financials, the research, the field notes, the
+computed ratios, the entity-appropriate scoring context, and the floors in
+capital letters:
+
+\begin{lstlisting}
+MATHEMATICALLY COMPUTED RATIO ANCHORS — HARD MINIMUM FLOORS:
+- Capacity  >= 73 — ICR 5.4x (5-7x — good)
+- Capital   >= 75 — D/E 0.46x (0.3-0.75x low)
+- Character >= 72 — Clean promoter, good reputation
+- Collateral>= 43 — Revenue 820Cr inferred asset base
+
+SCALE: 85-100 Excellent | 70-84 Good | 55-69 Moderate | 40-54 Weak | 0-39 Critical
+
+RULES:
+1. NCLT demerger/restructuring = neutral. Do NOT penalise Character or Conditions.
+2. Missing data for a large listed company is NOT bad data. Use scale inference.
+3. Sector "Strong" + "Low lending risk" -> Conditions >= 65.
+4. Each rationale must cite a specific number or data point.
+
+YOU MUST NOT SCORE BELOW THESE FLOORS.
+\end{lstlisting}
+
+And then, because instructions are not guarantees, the floors are enforced in
+Python anyway:
+
+\begin{lstlisting}[style=py]
+floors = {"capacity_score":  anchors.get("capacity_floor", 0),
+          "capital_score":   anchors.get("capital_floor", 0),
+          "character_score": anchors.get("character_floor", 0),
+          "collateral_score":anchors.get("collateral_floor", 0)}
+for key, floor in floors.items():
+    if result.get(key, 0) < floor:
+        print(f"  [FloorEnforced] {key}: {result.get(key)} -> {floor}")
+        result[key] = floor
+        result[f"{key}_floor_enforced"] = True
+\end{lstlisting}
+
+The \code{\_floor\_enforced} marker survives into the output, so it is possible
+to tell after the fact when the model and the arithmetic disagreed.
+
+If the call fails or the JSON will not parse, every score is set to zero,
+\code{scoring\_failed} is set, and the decision becomes
+\code{CANNOT\_ASSESS} with the condition ``Manual underwriter review mandatory
+before any disbursement''. The system refuses rather than guesses.
+
+\section{Stage 3 --- weights and penalties}
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\definecolor{c1}{HTML}{1B3A6B}\definecolor{c2}{HTML}{2471A3}
+\definecolor{c3}{HTML}{5499C7}\definecolor{c4}{HTML}{C9A84C}\definecolor{c5}{HTML}{D68910}
+\fill[c1] (0,0) rectangle (3.6,0.8);
+\fill[c2] (3.6,0) rectangle (6.6,0.8);
+\fill[c3] (6.6,0) rectangle (9.0,0.8);
+\fill[c4] (9.0,0) rectangle (10.8,0.8);
+\fill[c5] (10.8,0) rectangle (12.0,0.8);
+\node[white,font=\small\bfseries] at (1.8,0.4) {Capacity 30\%};
+\node[white,font=\small\bfseries] at (5.1,0.4) {Character 25\%};
+\node[white,font=\small\bfseries] at (7.8,0.4) {Capital 20\%};
+\node[white,font=\scriptsize\bfseries] at (9.9,0.4) {Coll.\ 15\%};
+\node[white,font=\scriptsize\bfseries] at (11.4,0.4) {10\%};
+\draw[vgrey] (0,0) rectangle (12,0.8);
+\end{tikzpicture}
+\end{center}
+
+\begin{lstlisting}[style=py]
+weights = {"capacity": 0.30, "character": 0.25, "capital": 0.20,
+           "collateral": 0.15, "conditions": 0.10}
+
+scores         = {c: max(five_cs.get(f"{c}_score", 1), 1) for c in weights}
+weighted_score = sum(scores[c] * weights[c] for c in weights)
+penalty, penalty_breakdown = self._calculate_penalties()
+final_score    = max(0, weighted_score - penalty)
+rating         = self._score_to_rating(final_score)
+\end{lstlisting}
+
+The \code{max(..., 1)} keeps a zero score from silently disappearing into the
+weighted sum, and \code{score\_breakdown} records each category's score, weight
+and point contribution for the dashboard.
+
+\subsection{The penalty engine}
+
+Twenty-five-odd conditions can raise a risk signal. Each declares a base
+penalty, a severity, a source string and (where it can be parsed out of the
+research summary) an event year. Nothing is a flat subtraction --- every signal
+is scaled:
+
+\[
+\text{adjusted} \;=\; \text{base} \times \underbrace{m_{\text{sev}}}_{\substack{\text{CRITICAL }1.5\\ \text{HIGH }1.0\\ \text{MEDIUM }0.7\\ \text{LOW }0.4}} \times \underbrace{f_{\text{conf}}}_{\substack{\geq 3\text{ sources }1.0\\ 2\text{ sources }0.7\\ 1\text{ source }0.4}} \times \underbrace{f_{\text{time}}}_{\substack{<1\text{ yr }1.0\\ 1\text{--}3\text{ yr }0.5\\ >3\text{ yr }0.25}}
+\]
+
+A single-source, four-year-old DRT case with a base of 8 and MEDIUM severity
+therefore contributes $8 \times 0.7 \times 0.4 \times 0.25 = 0.56$ points. A
+freshly-confirmed wilful default corroborated by two sources contributes
+$30 \times 1.5 \times 0.7 \times 1.0 = 31.5$ --- which then meets the cap.
+
+\begin{lstlisting}[style=py]
+raw_penalty = sum(s.adjusted_penalty for s in risk_signals)
+total = min(raw_penalty, 30)          # no single run can zero out a healthy company
+\end{lstlisting}
+
+\subsection{What raises a signal}
+
+\begin{center}
+\small
+\begin{longtable}{@{}p{4.4cm}rlp{5.4cm}@{}}
+\toprule
+\textbf{Signal} & \textbf{Base} & \textbf{Severity} & \textbf{Source} \\
+\midrule
+\endhead
+Audit qualified & 10 & HIGH & Annual report, auditor's report \\
+Going concern doubt & 15 & CRITICAL & Annual report, auditor's report \\
+NPA classification mentioned & 12 & HIGH & Annual report \\
+Wilful default in document & 30 & CRITICAL & Annual report \\
+Circular trading in document & 10 & HIGH & Annual report notes \\
+Promoter wilful defaulter & 30 & CRITICAL & RBI list / CIBIL \\
+Promoter criminal cases & 20 & HIGH & e-Courts / news \\
+SFIO investigation & 15 & HIGH & MCA / SFIO \\
+SEBI enforcement (unsettled) & 12 & HIGH & SEBI orders \\
+RBI restriction or direction & 15 & HIGH & RBI circulars \\
+IBC / CIRP proceedings & 25 & CRITICAL & NCLT / IBBI \\
+NCLT proceedings (non-excluded) & 20 & HIGH & NCLT database \\
+DRT recovery & 8 & MEDIUM & DRT database \\
+Circular trading (cross-ref) & 15 & HIGH & bank vs.\ annual report \\
+Revenue inflation (cross-ref) & 12 & HIGH & GST vs.\ annual report \\
+CIBIL score below 650 & 10 & HIGH & CIBIL commercial \\
+DPD 90+ & 15 & CRITICAL & CIBIL commercial \\
+Suit filed & 12 & HIGH & CIBIL commercial \\
+Wilful default flagged in CIBIL & 30 & CRITICAL & CIBIL commercial \\
+Factory underutilisation & 15 & HIGH & credit officer field notes \\
+Management evasive & 15 & HIGH & credit officer field notes \\
+Revenue mismatch noted in field & 20 & CRITICAL & credit officer field notes \\
+Deteriorating multi-year trend & 12 & HIGH & trend analysis \\
+Momentum score below $-30$ & 18 & CRITICAL & trend analysis \\
+Stress test CRITICAL / HIGH & 20 / 15 & CRITICAL / HIGH & stress testing \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Every signal is stored with its full derivation --- base, severity, confidence
+factor, temporal factor, source, event year --- and surfaced in the Risk
+Intelligence tab. That trail is what makes the ``walk the judge through your
+logic'' criterion answerable.
+
+\subsection{The demerger guard}
+
+\code{\_is\_excluded\_nclt()} prevents the single most likely false positive in
+Indian credit analysis:
+
+\begin{lstlisting}[style=py]
+EXCLUDED_NCLT_KEYWORDS = ["demerger", "merger", "amalgamat", "scheme of arrangement",
+    "restructur", "capital reduction", "buy back", "subdivision", "bonus", "split",
+    "approval granted", "nclt approved"]
+
+combined = str(nclt_type).lower() + " " + str(summary).lower()
+
+if any(excl in combined for excl in EXCLUDED_NCLT_KEYWORDS):
+    return True                                  # corporate action, not distress
+
+distress_keywords = ["insolvency", "liquidation", "winding up",
+                     "resolution professional", "moratorium", "cirp", "ibc",
+                     "corporate debtor", "suspended board"]
+if any(kw in combined for kw in distress_keywords):
+    return False                                 # genuine distress
+
+return True                                      # unclear -> lean to exclusion
+\end{lstlisting}
+
+The final \code{return True} is a deliberate bias: when the evidence is
+ambiguous the system prefers a false negative (missing a real problem) over a
+false positive (penalising a routine restructuring). That is defensible for a
+screening tool where a human signs off, and worth knowing about.
+
+\begin{warnbox}[title={\code{PENALTY\_RULES} is documentation, not code}]
+The module opens with a 45-line \code{PENALTY\_RULES} dictionary mapping names
+to (points, trigger type, label). Nothing reads it. The live implementation
+builds \code{RiskSignal} objects with hard-coded arguments in
+\code{\_calculate\_penalties()}. The dictionary survives as a readable summary
+of intent --- useful to a reader, misleading to anyone who edits it expecting
+behaviour to change.
+\end{warnbox}
+
+\section{Stage 4 --- blending rules with the model}
+
+\begin{lstlisting}[style=py]
+W_FIVECS, W_ML = 0.55, 0.45
+blended = round(W_FIVECS * fivecs_score + W_ML * ml_score, 2)
+
+divergence = abs(fivecs_score - ml_score)
+if divergence > 25:
+    alert = (f"HIGH DIVERGENCE ({divergence:.1f} pts): Five Cs={fivecs_score:.1f} "
+             f"vs ML={ml_score:.1f}. Senior credit officer review mandatory "
+             f"before disbursement.")
+elif divergence > 15:
+    alert = (f"MODEL DIVERGENCE ({divergence:.1f} pts): ... Document rationale "
+             f"for discrepancy.")
+\end{lstlisting}
+
+When the ML result is missing the blend falls back to the Five Cs score alone
+and labels itself ``Five Cs only (ML unavailable)'' --- the weights are
+reported in the output either way, so the CAM can state how the number was
+produced.
+
+\begin{notebox}[title=Why 55/45]
+The model's own docstring is honest about this: the weight is a heuristic, not
+an optimised parameter. Rules get the larger share because they are auditable
+and a credit committee can argue with them; the ML side is there to catch
+patterns the rules miss and, more usefully, to \emph{disagree} loudly when it
+sees something different.
+\end{notebox}
+
+\section{Stage 5 --- the decision}
+
+Four conditions bypass the score entirely and force a rejection.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{4.6cm}p{9.6cm}@{}}
+\toprule
+\textbf{Hard stop} & \textbf{Triggered by} \\
+\midrule
+Wilful defaulter & \code{research.promoter\_background.wilful\_defaulter}, the
+CIBIL flag, or the word ``wilful'' anywhere in the field notes \\
+Circular trading & cross-reference verdict \code{High}, or notes containing
+``circular'', ``round-trip'', ``suspicious transaction'' \\
+Revenue inflation & cross-reference verdict \code{High}, or notes containing
+``inflated'', ``mismatch'', ``discrepancy'', ``fake invoice'', ``window dressing'' \\
+Management integrity & notes containing ``evasive'', ``uncooperative'',
+``refused'', ``avoided'', ``lack of transparency'' \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Otherwise the blended score decides:
+
+\begin{lstlisting}[style=py]
+if hard_rejection:            decision = "REJECT"
+elif final_score >= 75:       decision = "APPROVE"
+elif final_score >= 50:       decision = "CONDITIONAL_APPROVE"
+else:                         decision = "REJECT"
+
+if rating in ("CCC", "D"):
+    decision = "REJECT"
+    rejection_triggers.append(f"Credit rating {rating} below lending threshold")
+\end{lstlisting}
+
+\subsection{Score to rating to price}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1.45mm,y=1cm]
+\definecolor{gAAA}{HTML}{1E8449}\definecolor{gAA}{HTML}{28B463}
+\definecolor{gA}{HTML}{7DCEA0}\definecolor{gBBB}{HTML}{F7DC6F}
+\definecolor{gBB}{HTML}{F5B041}\definecolor{gB}{HTML}{DC7633}
+\definecolor{gCCC}{HTML}{CD6155}\definecolor{gD}{HTML}{922B21}
+\fill[gD]   (0,0)  rectangle (35,0.75);
+\fill[gCCC] (35,0) rectangle (50,0.75);
+\fill[gB]   (50,0) rectangle (60,0.75);
+\fill[gBB]  (60,0) rectangle (68,0.75);
+\fill[gBBB] (68,0) rectangle (75,0.75);
+\fill[gA]   (75,0) rectangle (82,0.75);
+\fill[gAA]  (82,0) rectangle (90,0.75);
+\fill[gAAA] (90,0) rectangle (100,0.75);
+\draw[vgrey](0,0) rectangle (100,0.75);
+\foreach \x/\l in {17/D,42/CCC,55/B,64/BB,71/BBB,78/A,86/AA,95/AAA}
+  \node[white,font=\scriptsize\bfseries] at (\x,0.375) {\l};
+\foreach \x in {0,35,50,60,68,75,82,90,100}
+  \node[font=\tiny,text=vgrey,anchor=north] at (\x,-0.05) {\x};
+% rate row
+\node[font=\scriptsize,anchor=east,text=vgrey] at (-1,-0.75) {corporate rate};
+\foreach \x/\r in {55/15.5\%,64/14.0\%,71/13.0\%,78/12.5\%,86/11.5\%,95/11.0\%}
+  \node[font=\scriptsize,text=vblue] at (\x,-0.75) {\r};
+\foreach \x/\r in {17/reject,42/reject}
+  \node[font=\scriptsize,text=vred] at (\x,-0.75) {\r};
+\node[font=\scriptsize,anchor=east,text=vgrey] at (-1,-1.25) {decision};
+\node[font=\scriptsize,text=vred] at (25,-1.25) {REJECT};
+\node[font=\scriptsize,text=vorange] at (62,-1.25) {CONDITIONAL};
+\node[font=\scriptsize,text=vgreen] at (88,-1.25) {APPROVE};
+\draw[vgrey,thin] (50,-1.05)--(50,-1.45);
+\draw[vgrey,thin] (75,-1.05)--(75,-1.45);
+\end{tikzpicture}
+\caption{Blended score to rating to price to decision, for a corporate
+borrower. Banks, NBFCs and insurers use lower rate tables.}
+\end{figure}
+
+Rate tables live in \code{ENTITY\_CONFIGS}, and the difference between them is
+substantial --- a AAA bank borrows at 9.0\% where a AAA corporate pays 11.0\%:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Entity} & \textbf{AAA} & \textbf{AA} & \textbf{A} & \textbf{BBB} & \textbf{BB} & \textbf{B} & \textbf{CCC/D} \\
+\midrule
+Bank & 9.00 & 9.25 & 9.50 & 10.00 & 10.50 & 11.50 & --- \\
+Insurance & 9.50 & 9.75 & 10.00 & 10.50 & 11.00 & 12.00 & --- \\
+NBFC & 10.00 & 10.50 & 11.00 & 11.50 & 12.00 & 13.00 & --- \\
+Corporate & 11.00 & 11.50 & 12.50 & 13.00 & 14.00 & 15.50 & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Loan sizing}
+
+The recommended amount is the \emph{minimum} of every applicable ceiling, then
+capped and floored:
+
+\begin{lstlisting}[style=py]
+if nw  and nw  > 0: candidates.append(round(nw * loan_nw_ratio, 0))    # 5% of net worth
+if rev and rev > 0: candidates.append(round(rev * 0.015, 0))           # 1.5% of revenue
+if loan_assets_ratio and assets:                                       # banks/NBFCs only
+    candidates.append(round(assets * loan_assets_ratio, 0))
+if tr and inv:      candidates.append(round((tr + inv) * 0.30, 0))     # working-capital proxy
+
+raw_amount   = min(candidates) if candidates else 50.0
+final_amount = min(raw_amount, loan_max_cap_cr)      # 2000 Cr corporate, 5000 Cr bank
+final_amount = max(final_amount, LOAN_MIN_CR)        # 10 Cr
+\end{lstlisting}
+
+Taking the minimum is the conservative choice and it is the right one for a
+single-borrower exposure limit: whichever constraint binds first --- capital,
+scale, or working-capital need --- is the one that should govern.
+
+\subsection{Tenure from purpose}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Purpose keywords} & \textbf{Tenure} & \textbf{Logic} \\
+\midrule
+working capital, WC, short term, overdraft, OD & 12 months & self-liquidating \\
+refinance, promoter funding, general corporate & 36 months & default bucket \\
+term loan, capex, expansion, acquisition & 60 months & asset-backed \\
+project finance, infrastructure & 84 months & long gestation \\
+\emph{no match} & 36 months & default \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The research grade}
+
+Separately from the Five Cs, \code{\_research\_rating()} scores the research
+findings on a simple points ledger and grades A to D. It never changes the
+decision --- it appears in the CAM as a second opinion, with its evidence list
+attached.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{6.4cm}r@{\qquad}p{4.4cm}r@{}}
+\toprule
+\textbf{Positive} & \textbf{Pts} & \textbf{Negative} & \textbf{Pts} \\
+\midrule
+Clean promoter (Low risk) & $+2$ & Wilful defaulter & $-5$ \\
+Moderate promoter risk & $+1$ & IBC / CIRP proceedings & $-4$ \\
+Strong sector & $+2$ & Criminal cases & $-3$ \\
+Stable sector & $+1$ & Default mentioned in news & $-3$ \\
+Investment-grade external rating & $+2$ & SEBI enforcement & $-2$ \\
+Clean MCA record & $+1$ & RBI issues & $-2$ \\
+No regulatory actions & $+1$ & Stressed / distressed sector & $-2$ \\
+Positive news sentiment & $+1$ & DRT cases & $-1$ \\
+Low litigation risk & $+1$ & & \\
+\midrule
+\multicolumn{4}{@{}l@{}}{\footnotesize Grade: $\geq 6$ = A (Strong Proceed) \quad $\geq 2$ = B (Proceed) \quad $\geq -2$ = C (Caution) \quad otherwise D (Reject)} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{What the model cannot override}
+
+\begin{lstlisting}[style=py]
+# Hard-set computed values — Gemini cannot override these
+result["decision"]        = decision
+result["final_score"]     = round(final_score, 2)
+result["rating"]          = rating
+result["blend_details"]   = blend
+result["research_rating"] = research_rating
+
+if decision == "REJECT":
+    result["recommended_amount_crores"] = 0
+    result["interest_rate_percent"]     = None
+    result["tenure_months"]             = None
+else:
+    result["interest_rate_percent"]     = rate
+    result["recommended_amount_crores"] = amount
+    result["tenure_months"]             = tenure
+\end{lstlisting}
+
+Even with \code{OPTIMIZED\_API\_FLOW} off --- when Gemini is asked to write the
+rationale and is shown the numbers --- these six assignments run afterwards.
+
+\section{Everything else bolted onto the recommendation}
+
+Before returning, \code{generate\_recommendation()} attaches five more analyses,
+all delegated to \file{core/risk\_engine.py}:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{10.4cm}@{}}
+\toprule
+\textbf{Key} & \textbf{Contents} \\
+\midrule
+\code{divergence\_report} & rule vs.\ ML comparison with a plain-English explanation of why they differ \\
+\code{credit\_limit} & an independent limit calculation with a line-by-line breakdown \\
+\code{risk\_timeline} & chronological corporate events extracted from research summaries \\
+\code{fraud\_signals} + \code{fraud\_risk\_level} & pattern-based anomaly detection \\
+\code{risk\_signals\_detail} & every \code{RiskSignal} serialised with its full derivation \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{SWOT}
+
+The last Gemini call gets the financials, the research, the Five Cs scores and
+the final rating, and returns four lists. It is pure narrative --- nothing
+downstream reads it except the CAM, which renders it as a 2$\times$2 table.
+
+\begin{lstlisting}[style=py]
+return {"strengths": [...], "weaknesses": [...],
+        "opportunities": [...], "threats": [...]}
+\end{lstlisting}
+
+% ==================================================================
+\chapter{The Credit Appraisal Memo}
+% ==================================================================
+
+\section{\file{agents/cam\_agent.py} --- 40 lines of glue}
+
+The agent holds the seven inputs, calls \code{CAMGenerator.generate()}, and
+remembers where the PDF landed:
+
+\begin{lstlisting}[style=py]
+def run(self) -> str:
+    generator = CAMGenerator(output_dir=self.output_dir)
+    docx_path = generator.generate(
+        company_name=self.company_name, financials=self.financials,
+        research=self.research, scoring=self.scoring, cross_ref=self.cross_ref,
+        manual_notes=self.manual_notes, loan_amount=self.loan_amount,
+        loan_purpose=self.loan_purpose)
+    self.pdf_path = generator.last_pdf_path
+    return docx_path
+\end{lstlisting}
+
+\section{\file{core/cam\_generator.py} --- the document builder}
+
+Eleven sections, each its own method, appended in a fixed order. Sections
+appear only if they have content, so a run without SWOT or without specialised
+documents produces a shorter but still coherent memo.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=3.2mm,every node/.style={font=\scriptsize}]
+\node[box,minimum width=62mm,minimum height=6mm] (h) {Header band --- company, decision badge, rating};
+\node[box,minimum width=62mm,minimum height=6mm,below=of h] (e) {Executive summary --- 5-cell score card + rationale};
+\node[boxg,minimum width=62mm,minimum height=6mm,below=of e] (s) {SWOT --- 2$\times$2 coloured table \emph{(if present)}};
+\node[box,minimum width=62mm,minimum height=6mm,below=of s] (b) {Company background --- CIN, directors, promoters};
+\node[boxr,minimum width=62mm,minimum height=6mm,below=of b] (p) {Pre-cognitive risk signals \emph{(if any)}};
+\node[box,minimum width=62mm,minimum height=6mm,below=of p] (f) {Financial analysis --- metric / value / rationale};
+\node[boxg,minimum width=62mm,minimum height=6mm,below=of f] (sp) {Specialised: shareholding, borrowings, ALM, portfolio};
+\node[box,minimum width=62mm,minimum height=6mm,below=of sp] (c5) {Five Cs table --- score, weight, rationale};
+\node[box,minimum width=62mm,minimum height=6mm,below=of c5] (r) {Secondary research intelligence};
+\node[box,minimum width=62mm,minimum height=6mm,below=of r] (x) {Cross-document fraud intelligence};
+\node[boxn,minimum width=62mm,minimum height=6mm,below=of x] (n) {Credit officer field observations \emph{(if any)}};
+\node[boxgr,minimum width=62mm,minimum height=6mm,below=of n] (d) {Final recommendation --- decision box + terms + disclaimer};
+\foreach \a/\b in {h/e,e/s,s/b,b/p,p/f,f/sp,sp/c5,c5/r,r/x,x/n,n/d} \draw[fl](\a)--(\b);
+\end{tikzpicture}
+\caption{CAM section order. Gold sections render only when the matching data
+exists; red renders only when signals were detected.}
+\end{figure}
+
+\subsection{House style}
+
+Colours match the Vivriti palette, and two helpers do all the formatting work:
+
+\begin{lstlisting}[style=py]
+VIVRITI_BLUE = "1B3A6B";  VIVRITI_GOLD = "C9A84C";  LIGHT_BLUE = "E8F0FA"
+RED_ALERT    = "C0392B";  GREEN_OK     = "1E8449";  ORANGE_WARN = "D68910"
+
+def _set_cell_bg(cell, hex_color):        # python-docx has no cell-shading API
+    tcPr = cell._tc.get_or_add_tcPr()
+    shd  = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear"); shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), hex_color)
+    tcPr.append(shd)
+\end{lstlisting}
+
+Cell shading has to be injected as raw OOXML because \code{python-docx} does
+not expose it --- a small but necessary hack that gives the memo its banded
+tables and coloured decision badge.
+
+\subsection{The financial table adapts to the entity}
+
+Rows come from \code{get\_cam\_financial\_rows(entity\_type)}, so a bank's memo
+shows CASA ratio, provision coverage and Tier 1 capital where a corporate's
+shows EBITDA margin and current ratio. Each row also carries a
+\emph{Rationale / Source} column that distinguishes a directly-extracted value
+from a derived or inferred one:
+
+\begin{lstlisting}[style=py]
+rationale = "Direct extraction"
+if val == 0 and key == "total_borrowings_crores":
+    if "debt free" in str(f.get("extraction_notes", "")).lower():
+        rationale = "Inferred: Debt Free"
+elif "computed" in str(f.get("ratios_computed", "")):
+    if key in str(f.get("ratios_computed", "")):
+        rationale = "Derived/Computed"
+\end{lstlisting}
+
+\subsection{PDF export}
+
+\begin{lstlisting}[style=py]
+def _try_export_pdf(self, docx_path):
+    if not DOCX2PDF_AVAILABLE:
+        return None
+    try:
+        import pythoncom
+        pythoncom.CoInitialize()              # docx2pdf drives Word over COM
+        try:
+            pdf_path = os.path.splitext(docx_path)[0] + ".pdf"
+            docx2pdf_convert(docx_path, pdf_path)
+            return pdf_path if os.path.exists(pdf_path) else None
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception as e:
+        print(f"[CAMGenerator] PDF conversion skipped: {e}")
+        return None
+\end{lstlisting}
+
+This needs a real Word installation, which is why the UI has a disabled
+``PDF Export (N/A)'' button with a tooltip explaining the requirement rather
+than an error. On Linux or a container the Word file is still produced.
+
+Files land in \file{outputs/} as
+\code{CAM\_\{company\}\_\{YYYYMMDD\_HHMMSS\}.docx}, with the company name
+stripped to alphanumerics, spaces, hyphens and underscores and truncated to 40
+characters.
